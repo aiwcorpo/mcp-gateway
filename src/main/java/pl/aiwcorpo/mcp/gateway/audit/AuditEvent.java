@@ -236,6 +236,16 @@ public final class AuditEvent {
         return this;
     }
 
+    /**
+     * The connection options of a server changed: whether a header other than {@code Authorization} carries the internal JWT and the name of the
+     * file of the secret of the intermediary, or null for none (written as an explicit null). Never a value of a secret.
+     */
+    public AuditEvent connectionOptions(boolean jwtHeaderSet, String intermediaryRef) {
+        fields.put("jwtHeaderSet", jwtHeaderSet);
+        fields.put("intermediaryRef", intermediaryRef);
+        return this;
+    }
+
     /** {@code sha256:<hex>} of the UTF-8 text. */
     public static String sha256(String text) {
         try {

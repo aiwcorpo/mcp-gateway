@@ -74,16 +74,18 @@ public class RegistryStore {
             String credential = json.writeValueAsString(credentialJson(config.credential()));
             if (create) {
                 jdbc.sql("INSERT INTO servers (server_id, system, internal_url, credential, enabled, adapter, allow_plain_http, status, "
-                                + "last_checked_at, last_error, connection, pending_connection) "
-                                + "VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb)")
+                                + "last_checked_at, last_error, connection, pending_connection, connection_options) "
+                                + "VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)")
                         .params(config.serverId(), config.system(), config.internalUrl().toString(), credential, config.enabled(),
                                 config.adapter(), config.allowPlainHttp(), config.status(), timestamp(config.lastCheckedAt()),
-                                config.lastError(), connectionText(config.connection()), pendingText(config.pendingConnection())).update();
+                                config.lastError(), connectionText(config.connection()), pendingText(config.pendingConnection()),
+                                config.options().toJson(json)).update();
             } else {
-                // Only the credential and the switch change by hand: the address, the plain-http flag and the adapter mode are set when
-                // the server is added, the rest is what the gateway saw (saveState).
-                jdbc.sql("UPDATE servers SET credential = ?::jsonb, enabled = ?, updated_at = now() WHERE server_id = ?")
-                        .params(credential, config.enabled(), config.serverId()).update();
+                // Only the credential, the switch and the connection options change by hand: the address, the plain-http flag and the
+                // adapter mode are set when the server is added, the rest is what the gateway saw (saveState).
+                jdbc.sql("UPDATE servers SET credential = ?::jsonb, enabled = ?, connection_options = ?::jsonb, updated_at = now() "
+                                + "WHERE server_id = ?")
+                        .params(credential, config.enabled(), config.options().toJson(json), config.serverId()).update();
             }
         }
 
@@ -425,7 +427,7 @@ public class RegistryStore {
 
     private static final String CONFIG_SELECT = "SELECT server_id, system, internal_url, credential::text AS credential, enabled, adapter, "
             + "allow_plain_http, status, last_checked_at, last_error, connection::text AS connection, "
-            + "pending_connection::text AS pending_connection FROM servers";
+            + "pending_connection::text AS pending_connection, connection_options::text AS connection_options FROM servers";
 
     /** Every server of the registry, in serverId order. */
     public List<ServerConfig> configs() {
@@ -477,7 +479,8 @@ public class RegistryStore {
                 new ServerConfig.Credential(credential.path("required").asBoolean(true), accepted,
                         credential.path("type").asString(null)), rs.getBoolean("enabled"), rs.getBoolean("adapter"),
                 rs.getBoolean("allow_plain_http"), rs.getString("status"), checked == null ? null : checked.toInstant(),
-                rs.getString("last_error"), connection(rs.getString("connection")), pending(rs.getString("pending_connection")));
+                rs.getString("last_error"), connection(rs.getString("connection")), pending(rs.getString("pending_connection")),
+                pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.fromJson(json.readTree(rs.getString("connection_options"))));
     }
 
     private static java.sql.Timestamp timestamp(java.time.Instant at) {

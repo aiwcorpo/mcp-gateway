@@ -32,7 +32,10 @@ import tools.jackson.databind.json.JsonMapper;
 /**
  * Everything the gateway does to reach a server outside its MCP endpoint (C14, CC-249): the address check, the TLS probe, the pull of
  * {@code /.well-known/mcp-manifest} and the push of {@code /.well-known/mcp-policy-data}. The well-known paths are at the origin of the
- * {@code internalUrl}, not under its path. The name is resolved and every address judged right before each connection, so a name that
+ * {@code internalUrl} unless the connection options of the server put them next to its MCP endpoint ({@link WellKnown}). Behind an
+ * intermediary gateway or reverse proxy the internal JWT goes in the configured header and the token of the intermediary in
+ * {@code Authorization} ({@link IntermediaryTokens}), only over {@code https} and only when the connection is approved or its certificate
+ * validates as {@code ca}. The name is resolved and every address judged right before each connection, so a name that
  * now resolves to a refused address is not connected to. The HTTP client resolves the name again when it connects (a window that is
  * not closed): for {@code ca} and {@code pinned} the TLS handshake stops a rebinding name from being trusted, {@code plain} accepts the
  * window. Every request carries a new token of the right purpose and no client certificate.
@@ -54,7 +57,27 @@ public final class ServerLinks {
             Thread.ofPlatform().daemon().name("server-link-deadline").factory());
 
     /** Why a pull or a push did not reach the server's answer. */
-    public enum Failure { ADDRESS_REFUSED, TLS_HANDSHAKE_FAILED, UNREACHABLE, REJECTED, INVALID }
+    public enum Failure {
+        ADDRESS_REFUSED, TLS_HANDSHAKE_FAILED, UNREACHABLE, REJECTED, INVALID,
+        /** The token of the intermediary could not be had: nothing was sent. */
+        TOKEN_FAILED,
+        /** The server answered 401 to a pull that went without the token of the intermediary because the connection is not approved yet. */
+        TOKEN_WITHHELD
+    }
+
+    /**
+     * The server a request is for: {@code key} names it for the token cache (the serverId, or null for an address that is not in the registry
+     * yet), {@code options} are its connection options.
+     */
+    public record Target(String key, URI internalUrl, ConnectionOptions options) {
+        public static Target plain(URI internalUrl) {
+            return new Target(null, internalUrl, ConnectionOptions.DEFAULT);
+        }
+
+        public String tokenKey() {
+            return key != null ? key : "contact|" + internalUrl;
+        }
+    }
 
     /** The result of a pull: the manifest and the certificate the connection was made with, or a failure. */
     public record Pull(JsonNode manifest, Optional<ServerCertificate> certificate, Failure failure, String message) {
@@ -75,6 +98,7 @@ public final class ServerLinks {
     private final ServerTls tls;
     private final InternalTokenIssuer tokens;
     private final JsonMapper json;
+    private final IntermediaryTokens intermediary;
     private final Duration requestTimeout;
     private final Map<String, HttpClient> clients = new ConcurrentHashMap<>();
 
@@ -84,11 +108,25 @@ public final class ServerLinks {
 
     /** @param requestTimeout the budget of one pull or push, the headers and the body together */
     public ServerLinks(AddressPolicy addresses, ServerTls tls, InternalTokenIssuer tokens, JsonMapper json, Duration requestTimeout) {
+        this(addresses, tls, tokens, json, requestTimeout, new IntermediaryTokens(BoundSecrets.unconfigured(json), addresses, tls, json));
+    }
+
+    public ServerLinks(AddressPolicy addresses, ServerTls tls, InternalTokenIssuer tokens, JsonMapper json, IntermediaryTokens intermediary) {
+        this(addresses, tls, tokens, json, DEFAULT_REQUEST_TIMEOUT, intermediary);
+    }
+
+    public ServerLinks(AddressPolicy addresses, ServerTls tls, InternalTokenIssuer tokens, JsonMapper json, Duration requestTimeout,
+                       IntermediaryTokens intermediary) {
         this.requestTimeout = requestTimeout;
         this.addresses = addresses;
         this.tls = tls;
         this.tokens = tokens;
         this.json = json;
+        this.intermediary = intermediary;
+    }
+
+    public IntermediaryTokens intermediaryTokens() {
+        return intermediary;
     }
 
     public AddressPolicy addresses() {
@@ -164,45 +202,78 @@ public final class ServerLinks {
         return tls.probe(hostOf(url), portOf(url), CONNECT_TIMEOUT);
     }
 
-    private static URI wellKnown(URI internalUrl, String name) {
-        return internalUrl.resolve("/.well-known/" + name);
+    /** {@code GET} of the manifest under the approved trust, without an internal JWT: the server serves its manifest openly (C14). */
+    Pull pullManifest(URI internalUrl, String tlsMode, String fingerprint) {
+        return pullManifest(Target.plain(internalUrl), tlsMode, fingerprint);
     }
 
-    /** {@code GET /.well-known/mcp-manifest} under the approved trust, without a token: the server serves its manifest openly (C14). */
-    public Pull pullManifest(URI internalUrl, String tlsMode, String fingerprint) {
-        return pull(internalUrl, client(tlsMode, fingerprint));
+    /** The token of an intermediary, when the target has one, goes with the pull: the connection is approved. */
+    public Pull pullManifest(Target target, String tlsMode, String fingerprint) {
+        return pull(target, client(tlsMode, fingerprint), true);
+    }
+
+    Pull pullManifestBeforeApproval(URI internalUrl, String tlsMode, String fingerprint) {
+        return pullManifestBeforeApproval(Target.plain(internalUrl), tlsMode, fingerprint);
     }
 
     /**
      * The same pull before the connection is approved, under what a probe proposes. A pinned fingerprint here is whatever the server presented,
      * so the client is built for this one request and closed after it; {@code ca} and {@code plain} hold nothing the server chose and use the
-     * shared client.
+     * shared client. The token of an intermediary goes only under {@code ca}: a certificate that the server chose is no place for it.
      */
-    public Pull pullManifestBeforeApproval(URI internalUrl, String tlsMode, String fingerprint) {
+    public Pull pullManifestBeforeApproval(Target target, String tlsMode, String fingerprint) {
         if (!ServerTls.PINNED.equals(tlsMode)) {
-            return pull(internalUrl, client(tlsMode, fingerprint));
+            return pull(target, client(tlsMode, fingerprint), true);
         }
-        Optional<AddressPolicy.Refusal> refusal = checkAddress(internalUrl);
+        Optional<AddressPolicy.Refusal> refusal = checkAddress(target.internalUrl());
         if (refusal.isPresent()) {
             return Pull.failed(Failure.ADDRESS_REFUSED, refusal.get().message());
         }
         try (HttpClient once = tls.client(tlsMode, fingerprint, CONNECT_TIMEOUT)) {
-            return pull(internalUrl, once);
+            return pull(target, once, false);
         }
     }
 
-    private Pull pull(URI internalUrl, HttpClient http) {
+    /** The token of the intermediary, or the failure that stops the request; null token and null failure when none is configured or it may not leave. */
+    private record Bearer(String token, Failure failure, String message) {
+        static final Bearer NONE = new Bearer(null, null, null);
+    }
+
+    private Bearer bearer(Target target, boolean mayLeave) {
+        ConnectionOptions options = target.options();
+        if (!options.hasIntermediary() || !LinkHeaders.tokenMayLeave(target.internalUrl().getScheme(), mayLeave, false)) {
+            return Bearer.NONE;
+        }
+        IntermediaryTokens.Token token = intermediary.token(target.tokenKey(), options.intermediaryRef(), target.internalUrl());
+        return token.present() ? new Bearer(token.value(), null, null)
+                : new Bearer(null, Failure.TOKEN_FAILED, "no token of the intermediary: " + token.failure());
+    }
+
+    private Pull pull(Target target, HttpClient http, boolean tokenMayLeave) {
+        URI internalUrl = target.internalUrl();
         Optional<AddressPolicy.Refusal> refusal = checkAddress(internalUrl);
         if (refusal.isPresent()) {
             return Pull.failed(Failure.ADDRESS_REFUSED, refusal.get().message());
         }
+        Bearer bearer = bearer(target, tokenMayLeave);
+        if (bearer.failure() != null) {
+            return Pull.failed(bearer.failure(), bearer.message());
+        }
         String requestId = UuidV7.next();
-        HttpRequest request = HttpRequest.newBuilder(wellKnown(internalUrl, "mcp-manifest")).timeout(requestTimeout)
-                .header("X-Request-Id", requestId).header("Accept", "application/json").GET().build();
+        HttpRequest.Builder builder = HttpRequest.newBuilder(WellKnown.of(internalUrl, target.options(), WellKnown.MANIFEST)).timeout(requestTimeout)
+                .header("X-Request-Id", requestId).header("Accept", "application/json");
+        LinkHeaders.authentication(LinkHeaders.Request.MANIFEST, target.options().jwtHeader(), null, bearer.token()).forEach(builder::header);
         try {
             long deadline = System.nanoTime() + requestTimeout.toNanos();
-            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> response = http.send(builder.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             byte[] body = readBody(response, MAX_MANIFEST_BYTES, deadline);
+            if (response.statusCode() == 401 && target.options().hasIntermediary()) {
+                if (bearer.token() == null) {
+                    intermediary.note(target.tokenKey(), "intermediary_token_withheld_until_approval");
+                    return Pull.failed(Failure.TOKEN_WITHHELD, "the intermediary asks for its token, which waits for the approval of the connection");
+                }
+                intermediary.unauthorized(target.tokenKey(), bearer.token(), unauthorizedBody(body));
+            }
             if (response.statusCode() != 200) {
                 return Pull.failed(Failure.REJECTED, "GET /.well-known/mcp-manifest answered " + response.statusCode());
             }
@@ -219,6 +290,14 @@ public final class ServerLinks {
         }
     }
 
+    private JsonNode unauthorizedBody(byte[] body) {
+        try {
+            return body.length == 0 ? null : json.readTree(body);
+        } catch (JacksonException e) {
+            return null;
+        }
+    }
+
     /**
      * Whether the answer to a push says that the server did not take the data because it holds a higher revision than the one pushed
      * (vectors policy-data-push/ack-*); {@code accepted: false} with the same or a lower revision is the periodic push of unchanged data.
@@ -231,7 +310,7 @@ public final class ServerLinks {
      * Reads the body of a response up to {@code maxBytes} and no later than {@code deadlineNanos} ({@link System#nanoTime}): at the deadline the
      * stream is closed under the reader, which ends the read with an {@link IOException}.
      */
-    private static byte[] readBody(HttpResponse<InputStream> response, int maxBytes, long deadlineNanos) throws IOException {
+    static byte[] readBody(HttpResponse<InputStream> response, int maxBytes, long deadlineNanos) throws IOException {
         InputStream raw = response.body();
         AtomicBoolean expired = new AtomicBoolean();
         ScheduledFuture<?> guard = DEADLINES.schedule(() -> {
@@ -259,19 +338,33 @@ public final class ServerLinks {
      * An answer {@code accepted: false} with a revision above the one pushed means that the server holds data this gateway does not have: that
      * is not a delivery, it is logged, and the caller treats it like a push that failed.
      */
-    public Push pushPolicyData(URI internalUrl, String serverId, String tlsMode, String fingerprint, long revision, JsonNode body) {
+    Push pushPolicyData(URI internalUrl, String serverId, String tlsMode, String fingerprint, long revision, JsonNode body) {
+        return pushPolicyData(new Target(serverId, internalUrl, ConnectionOptions.DEFAULT), serverId, tlsMode, fingerprint, revision, body);
+    }
+
+    /** The internal JWT goes in the header of the options and the token of an intermediary, when there is one, in {@code Authorization}. */
+    public Push pushPolicyData(Target target, String serverId, String tlsMode, String fingerprint, long revision, JsonNode body) {
+        URI internalUrl = target.internalUrl();
         if (checkAddress(internalUrl).isPresent()) {
             return new Push(false, 0, null, Failure.ADDRESS_REFUSED);
         }
+        Bearer bearer = bearer(target, true);
+        if (bearer.failure() != null) {
+            return new Push(false, 0, null, bearer.failure());
+        }
         String requestId = UuidV7.next();
-        HttpRequest request = HttpRequest.newBuilder(wellKnown(internalUrl, "mcp-policy-data")).timeout(requestTimeout)
-                .header("Authorization", "Bearer " + tokens.forPolicyData(serverId, requestId, revision)).header("X-Request-Id", requestId)
-                .header("Content-Type", "application/json").header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
+        String jwt = tokens.forPolicyData(serverId, requestId, revision);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(WellKnown.of(internalUrl, target.options(), WellKnown.POLICY_DATA)).timeout(requestTimeout);
+        LinkHeaders.authentication(LinkHeaders.Request.POLICY_DATA, target.options().jwtHeader(), jwt, bearer.token()).forEach(builder::header);
+        HttpRequest request = builder.header("X-Request-Id", requestId).header("Content-Type", "application/json")
+                .header("Accept", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
         try {
             long deadline = System.nanoTime() + requestTimeout.toNanos();
             HttpResponse<InputStream> response = client(tlsMode, fingerprint).send(request, HttpResponse.BodyHandlers.ofInputStream());
             byte[] answer = readBody(response, MAX_ACK_BYTES, deadline);
+            if (response.statusCode() == 401 && bearer.token() != null) {
+                intermediary.unauthorized(target.tokenKey(), bearer.token(), unauthorizedBody(answer));
+            }
             if (response.statusCode() != 200) {
                 log.warn("policy data of {} was refused with {}", serverId, response.statusCode());
                 return new Push(false, response.statusCode(), null, Failure.REJECTED);

@@ -123,6 +123,9 @@ gateway:
   servers:
     # PEM file with CA certificates that the ca trust accepts besides the default trust store of the JVM.
     trusted-cas: ${MCP_SERVER_TRUSTED_CAS:}
+    # Directory of the operator with the files <credentialRef>.json that hold the credentials of an intermediary gateway or reverse proxy in front
+    # of a server, each bound to the origins it may be sent to. Every replica mounts the same directory; it holds these files only.
+    bound-secrets-dir: ${MCP_BOUND_SECRETS_DIR:}
     # More addresses and ranges that are never connected to (comma-separated, for example 10.9.0.0/16,203.0.113.7).
     refused-addresses: ${MCP_SERVER_REFUSED_ADDRESSES:}
     # Development stack only (DevstackGuard): test servers listen on the loopback interface, which the address check refuses.

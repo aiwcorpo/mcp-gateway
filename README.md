@@ -51,6 +51,14 @@ Required, in `deploy/gateway.env`. The Compose files set the database, Redis and
 
 Optional settings (allowed AI clients, rate limits, own certificate on the public port, refused server addresses) are listed in `src/main/resources/application.yml`.
 
+### Servers behind an intermediary
+
+A server can sit behind an intermediary gateway or reverse proxy. Three connection options of a server describe that: `wellKnownLocation` (`path` puts the well-known documents next to the MCP endpoint), `jwtHeader` (the header that carries the internal JWT, `Authorization` by default) and `intermediary.credentialRef` (the name of a file `<credentialRef>.json` in `MCP_BOUND_SECRETS_DIR`, which holds the client credentials of the intermediary and the origins its token may be sent to). The token of the intermediary goes in `Authorization` over https only, and the internal JWT then goes in the configured header.
+
+`intermediary.lastTokenError` in the view of a server is kept per gateway instance: behind a load balancer it can be null on one replica and set on another.
+
+Rolling deploy: an instance of an older version ignores these options and would send the internal JWT in `Authorization` to the intermediary. Set `jwtHeader` or `intermediary` on a server only after every instance runs this version, and remove them before any instance is rolled back.
+
 ## Tracing
 
 Off by default; no collector is needed. Set `MCP_OTLP_ENDPOINT` to the OTLP/HTTP traces URL of your collector, with the path, for example

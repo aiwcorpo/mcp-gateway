@@ -11,10 +11,23 @@ import java.util.Optional;
  *
  * @param connection the approved trust (tlsMode and fingerprint), null while none is approved
  * @param primitives the approved resources, templates and prompts next to the tools
+ * @param options    how the gateway reaches the server beyond its address (header of the internal JWT, intermediary, well-known location)
  */
 public record McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled,
                         CredentialPolicy credential, Map<String, ToolDefinition> tools, boolean adapter,
-                        pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection, Primitives primitives) {
+                        pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection, Primitives primitives,
+                        pl.aiwcorpo.mcp.gateway.link.ConnectionOptions options) {
+
+    public McpServer {
+        options = options == null ? pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.DEFAULT : options;
+    }
+
+    public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
+                     Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection,
+                     Primitives primitives) {
+        this(serverId, system, internalUrl, version, enabled, credential, tools, adapter, connection, primitives,
+                pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.DEFAULT);
+    }
 
     public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
                      Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection) {

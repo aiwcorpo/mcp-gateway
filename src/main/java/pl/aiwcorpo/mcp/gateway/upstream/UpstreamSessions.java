@@ -33,10 +33,12 @@ public class UpstreamSessions {
     }
 
     /** The client of a server and what it was made for: a change of its address or of the approved trust makes another client. */
-    private record Connection(java.net.URI url, String tlsMode, String fingerprint, StreamableHttpClient client) {
+    private record Connection(java.net.URI url, String tlsMode, String fingerprint, pl.aiwcorpo.mcp.gateway.link.ConnectionOptions options,
+                              StreamableHttpClient client) {
         boolean matches(McpServer server) {
             // A ca server renews its certificate without a new approval: only a pinned certificate is part of what the client was made for.
-            return url.equals(server.internalUrl()) && java.util.Objects.equals(tlsMode, server.connection().tlsMode())
+            return url.equals(server.internalUrl()) && options.equals(server.options())
+                    && java.util.Objects.equals(tlsMode, server.connection().tlsMode())
                     && (!"pinned".equals(tlsMode) || java.util.Objects.equals(fingerprint, server.connection().fingerprint()));
         }
     }
@@ -297,7 +299,7 @@ public class UpstreamSessions {
                     sessions.keySet().removeIf(key -> key.startsWith(server.serverId() + "|"));
                 }
                 connection = new Connection(server.internalUrl(), server.connection().tlsMode(), server.connection().fingerprint(),
-                        clientFactory.apply(server));
+                        server.options(), clientFactory.apply(server));
                 clients.put(server.serverId(), connection);
             }
             return connection.client();

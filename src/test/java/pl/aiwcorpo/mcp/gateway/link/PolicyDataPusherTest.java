@@ -54,7 +54,7 @@ class PolicyDataPusherTest {
         when(policies.dataFor("mcp-jira")).thenAnswer(call -> Optional.of(new PolicyService.ServerData(revision.get(), "sha256:" + "a".repeat(64),
                 ScopeMapping.empty(), List.of("claude-code"), List.of())));
         ServerLinks links = mock(ServerLinks.class);
-        when(links.pushPolicyData(any(), eq("mcp-jira"), any(), any(), anyLong(), any())).thenAnswer(call -> {
+        when(links.pushPolicyData(any(ServerLinks.Target.class), eq("mcp-jira"), any(), any(), anyLong(), any())).thenAnswer(call -> {
             pushed.add(call.getArgument(4));
             bodies.add(call.getArgument(5));
             return new ServerLinks.Push(delivered.get(), delivered.get() ? 200 : 0, null, delivered.get() ? null : ServerLinks.Failure.UNREACHABLE);

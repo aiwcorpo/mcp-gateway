@@ -2,6 +2,9 @@ package pl.aiwcorpo.mcp.gateway.registry;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -11,10 +14,17 @@ import java.util.Map;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
 
+import pl.aiwcorpo.mcp.gateway.audit.AuditLog;
+import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
+import pl.aiwcorpo.mcp.gateway.link.ConnectionOptions;
+import pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens;
+import pl.aiwcorpo.mcp.gateway.link.WellKnown;
+import pl.aiwcorpo.mcp.gateway.net.AddressPolicy;
 import pl.aiwcorpo.mcp.gateway.support.Manifests;
 import pl.aiwcorpo.mcp.gateway.support.Manifests.Tool;
 import pl.aiwcorpo.mcp.gateway.support.Vectors;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
@@ -40,11 +50,13 @@ class ServerConnectionVectorsTest {
                     case "availability" -> availability(document);
                     case "firstConnection" -> firstConnection(document);
                     case "addSystem" -> addSystem(document);
+                    case "createServer" -> createServer(document);
+                    case "connectionOptionsView" -> connectionOptionsView(document);
                     default -> throw new AssertionError("unknown kind in " + vector.name());
                 }
             }));
         }
-        assertThat(tests).hasSize(36);
+        assertThat(tests).hasSize(41);
         return tests;
     }
 
@@ -58,6 +70,50 @@ class ServerConnectionVectorsTest {
         String version = "broker".equals(input.path("receiver").asString()) ? text(input.get("confirmedBrokerVersion")) : text(input.get("contractsVersion"));
         assertThat(pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion.supportsNewClaims(version)).as(vector.path("description").asString())
                 .isEqualTo(vector.path("expected").path("emit").asBoolean());
+    }
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    /** The rule of {@code ServerAdmin.create}: a path of one segment is refused before anything is resolved, otherwise the manifest is pulled from here. */
+    private void createServer(JsonNode vector) {
+        JsonNode input = vector.path("input").path("createServer");
+        JsonNode expected = vector.path("expected");
+        String why = vector.path("description").asString();
+        ConnectionOptions options = new ConnectionOptions(input.path("wellKnownLocation").asString(null), null, null);
+        String internalUrl = input.path("internalUrl").asString();
+
+        boolean refused = options.wellKnownUnderPath() && !WellKnown.pathUsable(internalUrl);
+
+        assertThat(refused).as(why).isEqualTo(expected.path("status").asInt() == 422);
+        assertThat(!refused).as(why).isEqualTo(expected.path("created").asBoolean());
+        if (refused) {
+            assertThat(expected.path("error").asString()).isEqualTo("server_rejected");
+            assertThat(expected.path("reason").asString()).isEqualTo("internal_url_path_invalid");
+        } else {
+            assertThat(WellKnown.of(URI.create(internalUrl), options, WellKnown.MANIFEST).toString()).as(why)
+                    .isEqualTo(expected.path("manifestPulledFrom").asString());
+        }
+    }
+
+    private void connectionOptionsView(JsonNode vector) {
+        JsonNode input = vector.path("input").path("connectionOptionsView");
+        JsonNode expected = vector.path("expected");
+        String why = vector.path("description").asString();
+        ConnectionOptions options = new ConnectionOptions(input.path("wellKnownLocation").asString(null), input.path("jwtHeader").asString(null),
+                input.path("intermediary").path("credentialRef").asString(null));
+        ServerAdmin admin = new ServerAdmin(null, null, null, null, new AddressPolicy(false), null, new AuditLog(), "mcp-gateway", JSON, Clock.systemUTC(),
+                Duration.ZERO, id -> { }, new IntermediaryTokens(BoundSecrets.unconfigured(JSON), new AddressPolicy(false), null, JSON));
+        ServerConfig config = new ServerConfig("mcp-gateway-test", "jira", URI.create("https://gateway.corp.local/jira/mcp"),
+                new ServerConfig.Credential(false, List.of(), "none"), true, false, false, ServerConfig.PENDING_APPROVAL, null, null, null, null, options);
+
+        ObjectNode view = admin.view(config);
+
+        for (String field : List.of("wellKnownLocation", "jwtHeader", "intermediary")) {
+            assertThat(view.has(field)).as(why + " " + field).isEqualTo(expected.has(field));
+            if (expected.has(field)) {
+                assertThat(view.get(field)).as(why + " " + field).isEqualTo(expected.get(field));
+            }
+        }
     }
 
     private void addSystem(JsonNode vector) {

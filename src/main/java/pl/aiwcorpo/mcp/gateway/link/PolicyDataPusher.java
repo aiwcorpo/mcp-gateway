@@ -72,8 +72,9 @@ public final class PolicyDataPusher implements DisposableBean {
                 last.put(server.serverId(), new Last(0, nanos.getAsLong(), false));
                 return false;
             }
-            ServerLinks.Push result = links.pushPolicyData(server.internalUrl(), server.serverId(), server.connection().tlsMode(),
-                    server.connection().fingerprint(), data.get().revision(), PolicyDataDocument.of(json, data.get()));
+            ServerLinks.Push result = links.pushPolicyData(new ServerLinks.Target(server.serverId(), server.internalUrl(), server.options()),
+                    server.serverId(), server.connection().tlsMode(), server.connection().fingerprint(), data.get().revision(),
+                    PolicyDataDocument.of(json, data.get()));
             Last before = last.put(server.serverId(), new Last(data.get().revision(), nanos.getAsLong(), result.delivered()));
             boolean wasDown = before != null && !before.delivered();
             if (!result.delivered()) {

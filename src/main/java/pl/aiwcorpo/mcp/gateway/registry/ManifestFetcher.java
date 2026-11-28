@@ -23,8 +23,8 @@ public class ManifestFetcher {
         if (!server.connectionApproved()) {
             return Optional.empty();
         }
-        ServerLinks.Pull pull = links.pullManifest(server.internalUrl(), server.connection().tlsMode(),
-                server.connection().fingerprint());
+        ServerLinks.Pull pull = links.pullManifest(new ServerLinks.Target(server.serverId(), server.internalUrl(), server.options()),
+                server.connection().tlsMode(), server.connection().fingerprint());
         return pull.succeeded() ? Optional.of(pull.manifest()) : Optional.empty();
     }
 }

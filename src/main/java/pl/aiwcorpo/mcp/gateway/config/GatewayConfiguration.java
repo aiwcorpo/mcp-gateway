@@ -2,6 +2,7 @@ package pl.aiwcorpo.mcp.gateway.config;
 
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Optional;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -69,6 +70,8 @@ import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
 import pl.aiwcorpo.mcp.gateway.registry.DevBootstrap;
 import pl.aiwcorpo.mcp.gateway.registry.ServerAdmin;
 import pl.aiwcorpo.mcp.gateway.registry.ServerChecks;
+import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
+import pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens;
 import pl.aiwcorpo.mcp.gateway.link.PolicyDataPusher;
 import pl.aiwcorpo.mcp.gateway.link.ServerLinks;
 import pl.aiwcorpo.mcp.gateway.tracing.ClientLinkingReceiverHandler;
@@ -101,12 +104,16 @@ import pl.aiwcorpo.mcp.gateway.mcp.McpGatewayService;
 import pl.aiwcorpo.mcp.gateway.ratelimit.EndpointAuditThrottle;
 import pl.aiwcorpo.mcp.gateway.mcp.ToolsListCursor;
 import pl.aiwcorpo.mcp.gateway.mcp.ToolErrors;
+import pl.aiwcorpo.mcp.gateway.server.McpServer;
 import pl.aiwcorpo.mcp.gateway.server.ServerRegistry;
 import pl.aiwcorpo.mcp.gateway.tls.InternalTls;
+import pl.aiwcorpo.mcp.gateway.upstream.IntermediaryAccess;
 import pl.aiwcorpo.mcp.gateway.upstream.StreamableHttpClient;
+import pl.aiwcorpo.mcp.gateway.upstream.UpstreamException;
 import pl.aiwcorpo.mcp.gateway.upstream.UpstreamSessions;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 @Configuration
@@ -537,8 +544,16 @@ public class GatewayConfiguration {
     }
 
     @Bean
-    ServerLinks serverLinks(AddressPolicy addresses, ServerTls serverTls, InternalTokenIssuer tokens, JsonMapper gatewayJson) {
-        return new ServerLinks(addresses, serverTls, tokens, gatewayJson);
+    IntermediaryTokens intermediaryTokens(AddressPolicy addresses, ServerTls serverTls, JsonMapper gatewayJson, GatewayProperties properties) {
+        String directory = properties.servers().boundSecretsDir();
+        BoundSecrets secrets = new BoundSecrets(directory == null || directory.isBlank() ? null : Path.of(directory), gatewayJson);
+        return new IntermediaryTokens(secrets, addresses, serverTls, gatewayJson);
+    }
+
+    @Bean
+    ServerLinks serverLinks(AddressPolicy addresses, ServerTls serverTls, InternalTokenIssuer tokens, JsonMapper gatewayJson,
+                            IntermediaryTokens intermediaryTokens) {
+        return new ServerLinks(addresses, serverTls, tokens, gatewayJson, intermediaryTokens);
     }
 
     @Bean
@@ -555,9 +570,33 @@ public class GatewayConfiguration {
         return new UpstreamSessions(server -> new StreamableHttpClient(server.internalUrl(),
                 tracing.wrap(links.client(server.connection().tlsMode(), server.connection().fingerprint()), OutboundTracing.MCP_SERVER),
                 gatewayJson, upstream.timeout(),
-                upstream.maxResponseBytes(), () -> links.checkAddress(server.internalUrl()).map(refusal -> refusal.message())),
+                upstream.maxResponseBytes(), () -> links.checkAddress(server.internalUrl()).map(refusal -> refusal.message()),
+                server.options().jwtHeader(), intermediaryAccess(links, server)),
                 policyData::push, tokens, gatewayJson, properties.sessions().upstreamIdleTimeout(), clock, properties.componentId(),
                 properties.version());
+    }
+
+    /** The token of the intermediary of a server for the client of its MCP endpoint; none for a server without an intermediary. */
+    private static IntermediaryAccess intermediaryAccess(ServerLinks links, McpServer server) {
+        if (!server.options().hasIntermediary()) {
+            return IntermediaryAccess.NONE;
+        }
+        IntermediaryTokens tokens = links.intermediaryTokens();
+        return new IntermediaryAccess() {
+            @Override
+            public Optional<String> token() throws UpstreamException {
+                IntermediaryTokens.Token token = tokens.token(server.serverId(), server.options().intermediaryRef(), server.internalUrl());
+                if (!token.present()) {
+                    throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, "intermediary_token_failed");
+                }
+                return Optional.of(token.value());
+            }
+
+            @Override
+            public void unauthorized(String sentToken, JsonNode body) {
+                tokens.unauthorized(server.serverId(), sentToken, body);
+            }
+        };
     }
 
     @Bean
@@ -777,9 +816,9 @@ public class GatewayConfiguration {
     @Bean
     ServerAdmin serverAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ManifestValidator validator,
                             AddressPolicy addresses, PolicyService policies, AuditLog audit, GatewayProperties properties,
-                            JsonMapper gatewayJson, Clock clock, UpstreamSessions upstream) {
+                            JsonMapper gatewayJson, Clock clock, UpstreamSessions upstream, IntermediaryTokens intermediaryTokens) {
         return new ServerAdmin(store, registry, checks, validator, addresses, policies, audit, properties.componentId(), gatewayJson, clock,
-                properties.servers().refreshInterval(), upstream::forgetServer);
+                properties.servers().refreshInterval(), upstream::forgetServer, intermediaryTokens);
     }
 
     @Bean

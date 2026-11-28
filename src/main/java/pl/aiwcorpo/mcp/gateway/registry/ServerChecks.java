@@ -145,8 +145,14 @@ public final class ServerChecks implements DisposableBean {
      * the administrator approves the fingerprint afterwards, and nothing of the answer is approved by the pull).
      */
     public Contact contact(URI url, Instant now) {
+        return contact(ServerLinks.Target.plain(url), now);
+    }
+
+    /** The same with the connection options the administrator gave: the location of the well-known documents and the token of an intermediary. */
+    public Contact contact(ServerLinks.Target target, Instant now) {
+        URI url = target.internalUrl();
         if (!"https".equals(url.getScheme())) {
-            ServerLinks.Pull pull = links.pullManifest(url, ServerTls.PLAIN, null);
+            ServerLinks.Pull pull = links.pullManifest(target, ServerTls.PLAIN, null);
             return pull.succeeded() ? new Contact.Reached(new ServerConfig.PendingConnection(ServerTls.PLAIN, null, null, null, java.util.List.of(), null,
                     false, "first_connection", now), pull.manifest()) : failed(pull, false);
         }
@@ -160,7 +166,7 @@ public final class ServerChecks implements DisposableBean {
                     ? "the TLS handshake with the server failed" : "no TLS handshake could be made with the address");
         }
         String mode = ConnectionRules.proposal(true, presented.validatesAsCa());
-        ServerLinks.Pull pull = links.pullManifestBeforeApproval(url, mode, presented.leaf().fingerprint());
+        ServerLinks.Pull pull = links.pullManifestBeforeApproval(target, mode, presented.leaf().fingerprint());
         if (!pull.succeeded()) {
             return failed(pull, true);
         }
@@ -173,7 +179,7 @@ public final class ServerChecks implements DisposableBean {
             case TLS_HANDSHAKE_FAILED -> new Contact.Failed("tls_handshake_failed", pull.message());
             case INVALID -> new Contact.Failed("manifest_invalid", pull.message());
             case UNREACHABLE -> new Contact.Failed(https ? "tls_handshake_failed" : "manifest_unreachable", pull.message());
-            case REJECTED -> new Contact.Failed("manifest_unreachable", pull.message());
+            case REJECTED, TOKEN_FAILED, TOKEN_WITHHELD -> new Contact.Failed("manifest_unreachable", pull.message());
         };
     }
 
@@ -248,7 +254,7 @@ public final class ServerChecks implements DisposableBean {
             String statusNow = before.connectionApproved() || !ServerConfig.CONNECTED.equals(finalStatus) ? finalStatus
                     : ServerConfig.PENDING_APPROVAL;
             ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), before.credential(), before.enabled(),
-                    before.adapter(), before.allowPlainHttp(), statusNow, now, finalError, connection, pending);
+                    before.adapter(), before.allowPlainHttp(), statusNow, now, finalError, connection, pending, before.options());
             if (!sameObservation(before, after)) {
                 tx.saveState(after);
                 changed[0] = true;
@@ -294,6 +300,7 @@ public final class ServerChecks implements DisposableBean {
     /** One look at a server, over the network and nothing else. */
     Observation observe(ServerConfig config, Instant now) {
         URI url = config.internalUrl();
+        ServerLinks.Target target = new ServerLinks.Target(config.serverId(), url, config.options());
         ServerConfig.Connection approved = config.connection();
         boolean https = "https".equals(url.getScheme());
         String serverId = config.serverId();
@@ -301,7 +308,7 @@ public final class ServerChecks implements DisposableBean {
             if (!config.allowPlainHttp()) {
                 return Observation.failed(ServerConfig.UNREACHABLE, "plain_http_not_allowed");
             }
-            return afterPull(links.pullManifest(url, ServerTls.PLAIN, null), config, null, false, null);
+            return afterPull(links.pullManifest(target, ServerTls.PLAIN, null), config, null, false, null);
         }
         if (approved == null) {
             ServerTls.Presented presented;
@@ -313,10 +320,10 @@ public final class ServerChecks implements DisposableBean {
                 return Observation.failed(ServerConfig.UNREACHABLE, "tls_handshake_failed");
             }
             String mode = ConnectionRules.proposal(true, presented.validatesAsCa());
-            ServerLinks.Pull pull = links.pullManifestBeforeApproval(url, mode, presented.leaf().fingerprint());
+            ServerLinks.Pull pull = links.pullManifestBeforeApproval(target, mode, presented.leaf().fingerprint());
             return afterPull(pull, config, pendingOf(mode, presented, "first_connection", now), false, null);
         }
-        ServerLinks.Pull pull = links.pullManifest(url, approved.tlsMode(), approved.fingerprint());
+        ServerLinks.Pull pull = links.pullManifest(target, approved.tlsMode(), approved.fingerprint());
         if (pull.succeeded()) {
             ServerCertificate leaf = pull.certificate().orElse(null);
             boolean renewed = ServerTls.CA.equals(approved.tlsMode()) && leaf != null && !leaf.fingerprint().equals(approved.fingerprint());
@@ -353,6 +360,8 @@ public final class ServerChecks implements DisposableBean {
             case TLS_HANDSHAKE_FAILED -> Observation.failed(ServerConfig.UNREACHABLE, "tls_handshake_failed");
             case UNREACHABLE -> Observation.failed(ServerConfig.UNREACHABLE, https ? "tls_handshake_failed" : "manifest_unreachable");
             case REJECTED -> Observation.failed(ServerConfig.UNREACHABLE, "manifest_unreachable");
+            case TOKEN_FAILED -> Observation.failed(ServerConfig.UNREACHABLE, "intermediary_token_failed");
+            case TOKEN_WITHHELD -> Observation.failed(ServerConfig.UNREACHABLE, "intermediary_token_withheld_until_approval");
             case INVALID -> Observation.failed(ServerConfig.MANIFEST_INVALID, "manifest_invalid");
         };
     }

@@ -18,6 +18,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import pl.aiwcorpo.mcp.gateway.link.LinkHeaders;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -43,6 +44,9 @@ public class StreamableHttpClient {
     private final Duration timeout;
     private final int maxBytes;
     private final java.util.function.Supplier<Optional<String>> addressRefusal;
+    private final String jwtHeader;
+    private static final int MAX_UNAUTHORIZED_BODY = 64 * 1024;
+    private final IntermediaryAccess intermediary;
 
     public StreamableHttpClient(URI endpoint, HttpClient http, JsonMapper json, Duration timeout, int maxBytes) {
         this(endpoint, http, json, timeout, maxBytes, Optional::empty);
@@ -54,6 +58,18 @@ public class StreamableHttpClient {
      */
     public StreamableHttpClient(URI endpoint, HttpClient http, JsonMapper json, Duration timeout, int maxBytes,
                                 java.util.function.Supplier<Optional<String>> addressRefusal) {
+        this(endpoint, http, json, timeout, maxBytes, addressRefusal, "Authorization", IntermediaryAccess.NONE);
+    }
+
+    /**
+     * @param jwtHeader    the header of the internal JWT: {@code Authorization} carries {@code Bearer <jwt>}, any other header the bare token and
+     *                     then {@code Authorization} is left to the token of the intermediary
+     * @param intermediary the token of an intermediary in front of the server, sent in {@code Authorization} over {@code https} only
+     */
+    public StreamableHttpClient(URI endpoint, HttpClient http, JsonMapper json, Duration timeout, int maxBytes,
+                                java.util.function.Supplier<Optional<String>> addressRefusal, String jwtHeader, IntermediaryAccess intermediary) {
+        this.jwtHeader = jwtHeader;
+        this.intermediary = intermediary;
         this.endpoint = endpoint;
         this.http = http;
         this.json = json;
@@ -77,9 +93,12 @@ public class StreamableHttpClient {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
                 .POST(HttpRequest.BodyPublishers.ofString(request.body()));
-        headers(builder, request);
+        String sentToken = headers(builder, request);
         HttpResponse<InputStream> response = send(builder.build());
         int status = response.statusCode();
+        if (status == 401 && intermediary != IntermediaryAccess.NONE) {
+            intermediary.unauthorized(sentToken, unauthorizedBody(response, deadline));
+        }
         String sessionId = response.headers().firstValue("Mcp-Session-Id").orElse(null);
         InputStream raw = response.body();
         // HttpRequest.timeout covers only the response headers; the body (an SSE stream may stay open) gets
@@ -133,6 +152,23 @@ public class StreamableHttpClient {
         }
     }
 
+    /** The JSON body of a 401, which says whether the server or the intermediary refused; null when it has none or it is not JSON. */
+    private JsonNode unauthorizedBody(HttpResponse<InputStream> response, long deadline) {
+        InputStream raw = response.body();
+        AtomicBoolean expired = new AtomicBoolean();
+        ScheduledFuture<?> guard = DEADLINES.schedule(() -> {
+            expired.set(true);
+            closeQuietly(raw);
+        }, Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        try (InputStream body = new BoundedInputStream(raw, Math.min(maxBytes, MAX_UNAUTHORIZED_BODY))) {
+            return json.readTree(body.readAllBytes());
+        } catch (IOException | JacksonException e) {
+            return null;
+        } finally {
+            guard.cancel(false);
+        }
+    }
+
     /** Visible ASCII only, as the transport requires, and no longer than {@link #MAX_SESSION_ID} (a UUID, a JWT or a hash fits). */
     private static boolean validSessionId(String id) {
         return id.length() <= MAX_SESSION_ID && id.chars().allMatch(c -> c >= 0x21 && c <= 0x7e);
@@ -166,18 +202,26 @@ public class StreamableHttpClient {
             return;
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofNanos(remaining)).DELETE();
-        headers(builder, request);
         try {
+            headers(builder, request);
             http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream()).body().close();
-        } catch (IOException e) {
+        } catch (IOException | UpstreamException e) {
             // the session expires on the server anyway
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private static void headers(HttpRequest.Builder builder, UpstreamRequest request) {
-        builder.header("Authorization", "Bearer " + request.jwt());
+    /** Sets the headers of the request and returns the token of the intermediary that goes with it, or null. */
+    private String headers(HttpRequest.Builder builder, UpstreamRequest request) throws UpstreamException {
+        String token = null;
+        if (intermediary != IntermediaryAccess.NONE) {
+            if (!LinkHeaders.tokenMayLeave(endpoint.getScheme(), true, false)) {
+                throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, "intermediary_token_failed");
+            }
+            token = intermediary.token().orElse(null);
+        }
+        LinkHeaders.authentication(LinkHeaders.Request.MCP, jwtHeader, request.jwt(), token).forEach(builder::header);
         builder.header("X-Request-Id", request.requestId());
         if (request.sessionId() != null) {
             builder.header("Mcp-Session-Id", request.sessionId());
@@ -189,6 +233,7 @@ public class StreamableHttpClient {
             builder.header("X-MCP-Credential", request.credential().headerValue());
             builder.header("X-MCP-Credential-Type", request.credential().type());
         }
+        return token;
     }
 
     private HttpResponse<InputStream> send(HttpRequest request) throws UpstreamException {

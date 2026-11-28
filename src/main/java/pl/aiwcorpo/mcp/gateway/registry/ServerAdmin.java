@@ -22,6 +22,12 @@ import pl.aiwcorpo.mcp.gateway.audit.AuditEvent;
 import pl.aiwcorpo.mcp.gateway.audit.AuditLog;
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
 import pl.aiwcorpo.mcp.gateway.confirm.PendingCall;
+import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
+import pl.aiwcorpo.mcp.gateway.link.ConnectionOptions;
+import pl.aiwcorpo.mcp.gateway.link.HeaderNames;
+import pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens;
+import pl.aiwcorpo.mcp.gateway.link.ServerLinks;
+import pl.aiwcorpo.mcp.gateway.link.WellKnown;
 import pl.aiwcorpo.mcp.gateway.net.AddressPolicy;
 import pl.aiwcorpo.mcp.gateway.net.ServerUrl;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
@@ -47,8 +53,9 @@ public final class ServerAdmin {
     private static final Logger log = LoggerFactory.getLogger(ServerAdmin.class);
     private static final Set<String> CREDENTIAL_TYPES = Set.of("user-oauth", "user-secret", "token-exchange", "service-account");
     private static final Pattern SYSTEM_ID = Pattern.compile("^(?!(?:gateway|offboarding|portal|broker|prometheus|platform|admin|registry|adapter|internal|ci)$)[a-z][a-z0-9]{1,30}$");
-    private static final Set<String> ADD_FIELDS = Set.of("internalUrl", "allowPlainHttp", "credential", "expectedSystem");
-    private static final Set<String> PATCH_FIELDS = Set.of("credential", "enabled");
+    private static final Set<String> ADD_FIELDS = Set.of("internalUrl", "allowPlainHttp", "credential", "expectedSystem", "wellKnownLocation",
+            "jwtHeader", "intermediary");
+    private static final Set<String> PATCH_FIELDS = Set.of("credential", "enabled", "jwtHeader", "intermediary");
     private static final Set<String> APPROVE_FIELDS = Set.of("tlsMode", "fingerprint");
 
     /** A server as the API shows it, with the ETag of its settings. */
@@ -67,15 +74,17 @@ public final class ServerAdmin {
     private final Clock clock;
     private final Duration refreshInterval;
     private final Consumer<String> onDeleted;
+    private final IntermediaryTokens intermediary;
     private final Map<String, Instant> refreshed = new ConcurrentHashMap<>();
 
     /**
      * @param refreshInterval the shortest time between two refreshes of one server (5 s, C5); a faster one is refused with the seconds to wait
      * @param onDeleted       told the serverId after a server was removed: sessions and connections towards it are dropped
+     * @param intermediary    the secret files of the operator and the tokens fetched with them: read when an intermediary is set, for its view
      */
     public ServerAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ManifestValidator validator, AddressPolicy addresses,
                        PolicyService policies, AuditLog audit, String componentId, JsonMapper json, Clock clock, Duration refreshInterval,
-                       Consumer<String> onDeleted) {
+                       Consumer<String> onDeleted, IntermediaryTokens intermediary) {
         this.store = store;
         this.registry = registry;
         this.checks = checks;
@@ -88,6 +97,7 @@ public final class ServerAdmin {
         this.clock = clock;
         this.refreshInterval = refreshInterval;
         this.onDeleted = onDeleted;
+        this.intermediary = intermediary;
     }
 
     public List<Item> list() {
@@ -112,6 +122,16 @@ public final class ServerAdmin {
         settings.set("credential", credentialView(config.credential()));
         settings.put("enabled", config.enabled());
         settings.put("adapter", config.adapter());
+        ConnectionOptions options = config.options();
+        if (options.wellKnownUnderPath()) {
+            settings.put("wellKnownLocation", options.wellKnownLocation());
+        }
+        if (!options.jwtInAuthorization()) {
+            settings.put("jwtHeader", options.jwtHeader());
+        }
+        if (options.hasIntermediary()) {
+            settings.put("intermediaryRef", options.intermediaryRef());
+        }
         return PolicyService.etagOf(CanonicalJson.canonicalize(json.writeValueAsString(settings)));
     }
 
@@ -124,6 +144,16 @@ public final class ServerAdmin {
         node.set("credential", credentialView(config.credential()));
         node.put("enabled", config.enabled());
         node.put("adapter", config.adapter());
+        ConnectionOptions options = config.options();
+        if (options.wellKnownUnderPath()) {
+            node.put("wellKnownLocation", options.wellKnownLocation());
+        }
+        if (!options.jwtInAuthorization()) {
+            node.put("jwtHeader", options.jwtHeader());
+        }
+        if (options.hasIntermediary()) {
+            intermediaryView(node.putObject("intermediary"), config.serverId(), options.intermediaryRef());
+        }
         node.put("status", config.status());
         node.put("lastCheckedAt", seconds(config.lastCheckedAt()));
         node.put("lastError", config.lastError());
@@ -149,6 +179,32 @@ public final class ServerAdmin {
             shown.put("detectedAt", seconds(pending.detectedAt()));
         }
         return node;
+    }
+
+    /** The option and what is read from the file of the operator for it, never the client secret; {@code lastTokenError} is this instance's last fetch. */
+    private void intermediaryView(ObjectNode node, String serverId, String credentialRef) {
+        node.put("credentialRef", credentialRef);
+        BoundSecrets.Read read = intermediary.secrets().intermediary(credentialRef);
+        if (read.found()) {
+            BoundSecrets.IntermediarySecret secret = read.secret();
+            node.put("tokenUrl", secret.tokenUrl());
+            node.put("clientId", secret.clientId());
+            if (secret.scope() != null) {
+                node.put("scope", secret.scope());
+            }
+            if (secret.audience() != null) {
+                node.put("audience", secret.audience());
+            }
+            if (secret.resource() != null) {
+                node.put("resource", secret.resource());
+            }
+        }
+        String lastError = intermediary.lastError(serverId);
+        if (lastError != null) {
+            node.put("lastTokenError", lastError);
+        } else {
+            node.putNull("lastTokenError");
+        }
     }
 
     private ObjectNode credentialView(ServerConfig.Credential credential) {
@@ -193,6 +249,19 @@ public final class ServerAdmin {
         }
         ServerUrl url = parsed.get();
         boolean allowPlainHttp = body.path("allowPlainHttp").asBoolean(false);
+        Optional<ConnectionOptions> requested = connectionOptions(body, ConnectionOptions.DEFAULT, true);
+        if (requested.isEmpty()) {
+            return Outcome.rejected("invalid_request", null);
+        }
+        ConnectionOptions options = requested.get();
+        if (options.wellKnownUnderPath() && !WellKnown.pathUsable(body.get("internalUrl").asString())) {
+            return refused(requestId, administrator, "internal_url_path_invalid", "wellKnownLocation path needs a path of two segments or more "
+                    + "in internalUrl, without dot segments, a trailing slash, percent encoding, a query or a fragment");
+        }
+        Optional<String> optionsRefusal = optionsRefusal(options, url.uri(), allowPlainHttp);
+        if (optionsRefusal.isPresent()) {
+            return refused(requestId, administrator, optionsRefusal.get(), "the connection options of the server are not accepted");
+        }
         Optional<AddressPolicy.Refusal> refusal = addresses.check(url.host());
         if (refusal.isPresent()) {
             return refused(requestId, administrator, refusal.get().address() == null ? "tls_handshake_failed" : "address_refused",
@@ -202,7 +271,9 @@ public final class ServerAdmin {
             return refused(requestId, administrator, "plain_http_not_allowed", "http needs allowPlainHttp");
         }
         Instant now = clock.instant();
-        ServerChecks.Contact contact = checks.contact(url.uri(), now);
+        ServerLinks.Target contactTarget = new ServerLinks.Target(null, url.uri(), options);
+        ServerChecks.Contact contact = checks.contact(contactTarget, now);
+        intermediary.forget(contactTarget.tokenKey());
         if (contact instanceof ServerChecks.Contact.Failed failed) {
             return refused(requestId, administrator, failed.reason(), failed.message());
         }
@@ -238,7 +309,7 @@ public final class ServerAdmin {
         String serverId = "mcp-" + system;
         String credentialJson = validator.credentialJson(manifest);
         String namespace = manifest.path("policies").path("namespace").asString("");
-        ServerConfig config = ServerConfig.added(serverId, system, url.uri(), credential, adapter, allowPlainHttp, reached.pending(), now);
+        ServerConfig config = ServerConfig.added(serverId, system, url.uri(), credential, adapter, allowPlainHttp, reached.pending(), now, options);
         RegistryService.Stored[] stored = {null};
         Outcome<Item> written = store.locked(serverId, tx -> {
             if (tx.config().isPresent()) {
@@ -314,6 +385,7 @@ public final class ServerAdmin {
             return Outcome.of(Outcome.Status.PRECONDITION_REQUIRED);
         }
         List<String> changed = new ArrayList<>();
+        ConnectionOptions[] optionsAfter = {null};
         Outcome<Item> written = store.locked(serverId, tx -> {
             Optional<ServerConfig> current = tx.config();
             if (current.isEmpty()) {
@@ -339,9 +411,24 @@ public final class ServerAdmin {
                 return Outcome.rejected("invalid_request", null);
             }
             boolean enabled = body.has("enabled") ? body.get("enabled").asBoolean() : before.enabled();
+            ConnectionOptions options = before.options();
+            if (body.has("jwtHeader") || body.has("intermediary")) {
+                Optional<ConnectionOptions> requested = connectionOptions(body, before.options(), false);
+                if (requested.isEmpty()) {
+                    return Outcome.rejected("invalid_request", null);
+                }
+                options = requested.get();
+                Optional<String> optionsRefusal = optionsRefusal(options, before.internalUrl(), before.allowPlainHttp());
+                if (optionsRefusal.isPresent()) {
+                    return Outcome.rejected(optionsRefusal.get(), "the connection options of the server are not accepted");
+                }
+            }
             ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), credential, enabled, before.adapter(),
                     before.allowPlainHttp(), before.status(), before.lastCheckedAt(), before.lastError(), before.connection(),
-                    before.pendingConnection());
+                    before.pendingConnection(), options);
+            if (!before.options().equals(options)) {
+                optionsAfter[0] = options;
+            }
             if (!before.credential().equals(after.credential())) {
                 changed.add("credential");
             }
@@ -352,7 +439,15 @@ public final class ServerAdmin {
             return Outcome.ok(item(after));
         });
         if (written.succeeded()) {
-            audit.emit(base(requestId, administrator, serverId).reason("server_updated").changedFields(changed).outcome("ok"));
+            if (!changed.isEmpty() || optionsAfter[0] == null) {
+                audit.emit(base(requestId, administrator, serverId).reason("server_updated").changedFields(changed).outcome("ok"));
+            }
+            if (optionsAfter[0] != null) {
+                // changedFields is a closed list of credential and enabled: a change of the options has an event of its own, with no values.
+                audit.emit(base(requestId, administrator, serverId).reason("server_connection_options_updated")
+                        .connectionOptions(!optionsAfter[0].jwtInAuthorization(), optionsAfter[0].intermediaryRef()).outcome("ok"));
+                intermediary.forget(serverId);
+            }
             applyHere();
         } else if (written.status() == Outcome.Status.REJECTED && !"invalid_request".equals(written.reason())) {
             audit.emit(base(requestId, administrator, serverId).reason(written.reason()).outcome("denied"));
@@ -392,7 +487,8 @@ public final class ServerAdmin {
             ServerConfig.Connection connection = new ServerConfig.Connection(tlsMode, fingerprint, pending.subject(), pending.issuer(),
                     pending.sans(), pending.notAfter(), administrator.sub(), now.truncatedTo(ChronoUnit.MILLIS));
             ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), before.credential(), before.enabled(),
-                    before.adapter(), before.allowPlainHttp(), before.status(), before.lastCheckedAt(), before.lastError(), connection, null);
+                    before.adapter(), before.allowPlainHttp(), before.status(), before.lastCheckedAt(), before.lastError(), connection, null,
+                    before.options());
             tx.saveState(after);
             replaced[0] = before.connection();
             return Outcome.ok(after);
@@ -434,6 +530,58 @@ public final class ServerAdmin {
         }
         Optional<ServerConfig> after = checks.check(requestId, serverId);
         return after.<Outcome<Item>>map(config -> Outcome.ok(item(config))).orElseGet(() -> Outcome.of(Outcome.Status.NOT_FOUND));
+    }
+
+    /**
+     * The connection options a request asks for, on top of {@code base}: empty when a field is not of the shape (400). {@code wellKnownLocation}
+     * is only in an add request, the PATCH object is closed to it. {@code intermediary: null} removes the option, in a PATCH only.
+     */
+    private static Optional<ConnectionOptions> connectionOptions(JsonNode body, ConnectionOptions base, boolean add) {
+        String location = base.wellKnownLocation();
+        String header = base.jwtHeader();
+        String reference = base.intermediaryRef();
+        if (body.has("wellKnownLocation")) {
+            JsonNode value = body.get("wellKnownLocation");
+            if (!add || !value.isString() || !Set.of(ConnectionOptions.ORIGIN, ConnectionOptions.PATH).contains(value.asString())) {
+                return Optional.empty();
+            }
+            location = value.asString();
+        }
+        if (body.has("jwtHeader")) {
+            if (!body.get("jwtHeader").isString()) {
+                return Optional.empty();
+            }
+            header = body.get("jwtHeader").asString();
+            if (ConnectionOptions.AUTHORIZATION.equalsIgnoreCase(header)) {
+                header = ConnectionOptions.AUTHORIZATION;
+            }
+        }
+        if (body.has("intermediary")) {
+            JsonNode value = body.get("intermediary");
+            if (value.isNull() && !add) {
+                reference = null;
+            } else if (value.isObject() && value.size() == 1 && value.path("credentialRef").isString()
+                    && BoundSecrets.REFERENCE.matcher(value.get("credentialRef").asString()).matches()) {
+                reference = value.get("credentialRef").asString();
+            } else {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(new ConnectionOptions(location, header, reference));
+    }
+
+    /**
+     * The reason of {@code 422 server_rejected} for options that cannot be used: the name of the header (the shared list of reserved names), then
+     * the file of the intermediary (missing, invalid, plain http, origin not listed, JWT in Authorization). Empty when they can.
+     */
+    private Optional<String> optionsRefusal(ConnectionOptions options, java.net.URI internalUrl, boolean allowPlainHttp) {
+        if (!HeaderNames.allowed(options.jwtHeader(), HeaderNames.Use.JWT_HEADER)) {
+            return Optional.of(HeaderNames.reason(HeaderNames.Use.JWT_HEADER));
+        }
+        if (options.hasIntermediary()) {
+            return intermediary.secrets().refusal(options.intermediaryRef(), internalUrl, allowPlainHttp, options.jwtHeader());
+        }
+        return Optional.empty();
     }
 
     private static boolean allKnown(JsonNode body, Set<String> fields) {
@@ -500,6 +648,7 @@ public final class ServerAdmin {
                 checks.forgetClient(gone[0]);
             }
             audit.emit(base(requestId, administrator, serverId).reason("server_deleted").outcome("ok"));
+            intermediary.forget(serverId);
             removedScopes.forEach(removed -> audit.emit(base(requestId, administrator, serverId).reason("scope_mapping_entry_removed")
                     .outcome("ok").group(removed.group()).resource(new PendingCall.Resource(removed.type(), removed.local(), null))));
             removedOverrides.forEach(override -> audit.emit(base(requestId, administrator, serverId).reason("override_removed")

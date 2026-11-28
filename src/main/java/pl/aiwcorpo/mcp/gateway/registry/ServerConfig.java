@@ -4,6 +4,8 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 
+import pl.aiwcorpo.mcp.gateway.link.ConnectionOptions;
+
 /**
  * One server as the registry holds it (C5 {@code ServerConfig}): the rows of table {@code servers}. The settings come from the
  * administrator and from the manifest at the time the server was added; the connection and the state of the last check are what the
@@ -12,10 +14,23 @@ import java.util.List;
  * @param status          {@code pending_approval}, {@code connected}, {@code unreachable}, {@code certificate_changed} or {@code manifest_invalid}
  * @param connection      the trust the administrator approved, null until the first approval
  * @param pendingConnection what waits for an approval: the first connection, or a certificate the approved trust did not accept
+ * @param options    how the gateway reaches the server beyond its address: the location of the well-known documents, the header of the internal
+ *                   JWT and the secret file of an intermediary
  */
 public record ServerConfig(String serverId, String system, URI internalUrl, Credential credential, boolean enabled, boolean adapter,
                            boolean allowPlainHttp, String status, Instant lastCheckedAt, String lastError, Connection connection,
-                           PendingConnection pendingConnection) {
+                           PendingConnection pendingConnection, ConnectionOptions options) {
+
+    public ServerConfig {
+        options = options == null ? ConnectionOptions.DEFAULT : options;
+    }
+
+    public ServerConfig(String serverId, String system, URI internalUrl, Credential credential, boolean enabled, boolean adapter,
+                        boolean allowPlainHttp, String status, Instant lastCheckedAt, String lastError, Connection connection,
+                        PendingConnection pendingConnection) {
+        this(serverId, system, internalUrl, credential, enabled, adapter, allowPlainHttp, status, lastCheckedAt, lastError, connection,
+                pendingConnection, ConnectionOptions.DEFAULT);
+    }
 
     public static final String PENDING_APPROVAL = "pending_approval";
     public static final String CONNECTED = "connected";
@@ -48,8 +63,9 @@ public record ServerConfig(String serverId, String system, URI internalUrl, Cred
 
     /** A server added just now: nothing approved, nothing checked beyond the probe that produced {@code pending}. */
     public static ServerConfig added(String serverId, String system, URI url, Credential credential, boolean adapter, boolean allowPlainHttp,
-                                     PendingConnection pending, Instant now) {
-        return new ServerConfig(serverId, system, url, credential, true, adapter, allowPlainHttp, PENDING_APPROVAL, now, null, null, pending);
+                                     PendingConnection pending, Instant now, ConnectionOptions options) {
+        return new ServerConfig(serverId, system, url, credential, true, adapter, allowPlainHttp, PENDING_APPROVAL, now, null, null, pending,
+                options);
     }
 
     public boolean connectionApproved() {
@@ -62,6 +78,6 @@ public record ServerConfig(String serverId, String system, URI internalUrl, Cred
      */
     public ServerConfig withoutObservation() {
         return new ServerConfig(serverId, system, internalUrl, credential, enabled, adapter, allowPlainHttp, PENDING_APPROVAL, null, null,
-                connection, pendingConnection);
+                connection, pendingConnection, options);
     }
 }

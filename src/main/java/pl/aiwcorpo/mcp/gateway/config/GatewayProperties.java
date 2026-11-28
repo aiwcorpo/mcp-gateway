@@ -260,6 +260,10 @@ public record GatewayProperties(
              */
             String trustedCas,
             /*
+             * Directory with the secret files of the intermediaries (MCP_BOUND_SECRETS_DIR); empty means that no server can use an intermediary.
+             */
+            @DefaultValue("") String boundSecretsDir,
+            /*
              * Addresses and ranges (comma-separated, 10.9.0.0/16 or fd12::/16) that are never connected to, in addition to the built-in refusals
              * (MCP_SERVER_REFUSED_ADDRESSES); for the addresses of a deployment that a server must not be at, such as an internal metadata proxy.
              */
