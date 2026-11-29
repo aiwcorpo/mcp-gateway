@@ -219,6 +219,21 @@ public final class ForeignRegistration {
             return original == null ? new Result(409, "server_exists", null, null, null, null, List.of(), false, null, null)
                     : refused("adopt_not_applicable");
         }
+        try {
+            return afterStore(system, original, row, plain, now);
+        } catch (RuntimeException e) {
+            try {
+                undone(row, original, List.of("POST config"), "connector_unreachable", null, null);
+            } catch (RuntimeException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
+    }
+
+    /** Everything after the row was stored: any exception here is undone by the caller, so no row or configuration stays behind. */
+    private Result afterStore(String system, ServerConfig original, ServerConfig row, boolean plain, Instant now) {
+        String serverId = row.serverId();
         List<String> calls = new ArrayList<>(List.of("POST config"));
         Pushed pushed = gate.push(row);
         if (pushed.kind() == Pushed.Kind.REJECTED) {
@@ -276,11 +291,14 @@ public final class ForeignRegistration {
     private Result undone(ServerConfig row, ServerConfig original, List<String> calls, String reason, String manifestReason, String connectorReason) {
         List<String> all = new ArrayList<>(calls);
         all.add("DELETE config");
-        gate.delete(row);
-        if (original == null) {
-            rows.remove(row.serverId());
-        } else {
-            rows.restore(original);
+        try {
+            gate.delete(row);
+        } finally {
+            if (original == null) {
+                rows.remove(row.serverId());
+            } else {
+                rows.restore(original);
+            }
         }
         return new Result(422, "server_rejected", reason, manifestReason, connectorReason, null, List.copyOf(all), false, null, null);
     }
@@ -295,7 +313,7 @@ public final class ForeignRegistration {
         boolean validatesAsCa = certificate.path("validatesAsCa").asBoolean(false);
         return new ServerConfig.PendingConnection(validatesAsCa ? "ca" : "pinned", certificate.path("fingerprint").asString(null),
                 certificate.path("subject").asString(null), certificate.path("issuer").asString(null), sans,
-                certificate.has("notAfter") ? Instant.parse(certificate.get("notAfter").asString()) : null, validatesAsCa, "first_connection", now);
+                notAfter(certificate), validatesAsCa, "first_connection", now);
     }
 
     /** The certificate of an answer of the connector as the registry holds the certificate of a connection. */
@@ -303,6 +321,17 @@ public final class ForeignRegistration {
         List<String> sans = new ArrayList<>();
         certificate.path("sans").forEach(name -> sans.add(name.asString()));
         return new pl.aiwcorpo.mcp.gateway.tls.ServerCertificate(certificate.path("fingerprint").asString(), certificate.path("subject").asString(null),
-                certificate.path("issuer").asString(null), sans, certificate.has("notAfter") ? Instant.parse(certificate.get("notAfter").asString()) : null);
+                certificate.path("issuer").asString(null), sans, notAfter(certificate));
+    }
+
+    private static Instant notAfter(JsonNode certificate) {
+        if (!certificate.has("notAfter")) {
+            return null;
+        }
+        try {
+            return Instant.parse(certificate.get("notAfter").asString());
+        } catch (java.time.format.DateTimeParseException e) {
+            return null;
+        }
     }
 }

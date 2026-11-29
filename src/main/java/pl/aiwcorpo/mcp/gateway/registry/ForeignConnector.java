@@ -46,7 +46,13 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         this.ownAddresses = ownAddresses;
         this.clock = clock;
         this.json = json;
+        if (addresses.refusedEntries().size() > MAX_OWN_REFUSED) {
+            throw new IllegalStateException("MCP_SERVER_REFUSED_ADDRESSES has " + addresses.refusedEntries().size() + " entries, at most " + MAX_OWN_REFUSED
+                    + " fit the address policy the connector accepts (256 with the addresses of the gateway and of the connector)");
+        }
     }
+
+    private static final int MAX_OWN_REFUSED = 200;
 
     private ServerLinks.Target target(ServerConfig config) {
         return new ServerLinks.Target(config.serverId(), endpoint.internalUrl(config.serverId()), config.options());
@@ -86,9 +92,8 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         }
         JsonNode discovery = foreign.discovery();
         if (discovery.isObject()) {
-            BoundSecrets.DiscoverySecret secret = secrets.discovery(discovery.path("credentialRef").asString());
-            if (secret != null && secret.foreignUrl().equals(foreign.foreignUrl())
-                    && secret.headerName().equalsIgnoreCase(discovery.path("headerName").asString())) {
+            BoundSecrets.DiscoverySecret secret = discoverySecret(foreign);
+            if (secret != null) {
                 body.putObject("discovery").put("headerName", secret.headerName()).put("headerValue", secret.headerValue());
             }
         }
@@ -101,8 +106,19 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         return body;
     }
 
+    /** The entry of the operator file the discovery of the server refers to, or null when it is gone or no longer bound to this address and header. */
+    private BoundSecrets.DiscoverySecret discoverySecret(ForeignServer foreign) {
+        JsonNode discovery = foreign.discovery();
+        BoundSecrets.DiscoverySecret secret = secrets.discovery(discovery.path("credentialRef").asString());
+        return secret != null && secret.foreignUrl().equals(foreign.foreignUrl())
+                && secret.headerName().equalsIgnoreCase(discovery.path("headerName").asString()) ? secret : null;
+    }
+
     @Override
     public ForeignRegistration.Pushed push(ServerConfig config) {
+        if (config.foreign().discovery().isObject() && discoverySecret(config.foreign()) == null) {
+            return ForeignRegistration.Pushed.rejected("discovery_unavailable");
+        }
         long revision = config.foreign().configRevision();
         ServerLinks.ConfigPush sent = links.pushConnectorConfig(target(config), endpoint.trust().tlsMode(), config.serverId(), revision, body(config));
         if (!sent.reached()) {
@@ -110,7 +126,7 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         }
         if (sent.rejected()) {
             String reason = sent.body() == null ? null : sent.body().path("reason").asString(null);
-            return ForeignRegistration.Pushed.rejected(reason == null || !reason.matches("^[a-z][a-z0-9_]*$") ? "unknown" : reason);
+            return ForeignRegistration.Pushed.rejected(reason == null || !reason.matches("^[a-z][a-z0-9_]{0,63}$") ? "unknown" : reason);
         }
         if (!sent.accepted()) {
             return ForeignRegistration.Pushed.unreachable();
@@ -123,12 +139,61 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         return ForeignRegistration.Pushed.accepted(ack);
     }
 
-    /** The parts of an answer the view shows: what the connector saw of the foreign server and of its catalog. */
+    private static final int OBSERVED_TEXT = 256;
+    private static final int OBSERVED_SANS = 8;
+    private static final int OBSERVED_FIELDS = 32;
+
+    /**
+     * The parts of an answer the view shows: what the connector saw of the foreign server and of its catalog. The connector sends a certificate
+     * with long names and up to 100 alternative names, so only a bounded projection is stored (it must fit the size limit of the column).
+     */
     static ObjectNode observation(JsonNode ack) {
         ObjectNode seen = JsonMapper.builder().build().createObjectNode();
-        seen.set("foreign", ack.path("foreign").deepCopy());
-        seen.set("catalog", ack.path("catalog").deepCopy());
+        ObjectNode foreign = scalars(ack.path("foreign"));
+        JsonNode certificate = ack.path("foreign").path("certificate");
+        if (certificate.isObject()) {
+            ObjectNode kept = scalars(certificate);
+            JsonNode sans = certificate.path("sans");
+            if (sans.isArray()) {
+                var names = kept.putArray("sans");
+                int count = 0;
+                for (JsonNode name : sans) {
+                    if (count++ < OBSERVED_SANS) {
+                        names.add(bounded(name.asString("")));
+                    }
+                }
+                kept.put("sanCount", count);
+            }
+            foreign.set("certificate", kept);
+        }
+        seen.set("foreign", foreign);
+        seen.set("catalog", scalars(ack.path("catalog")));
         return seen;
+    }
+
+    private static String bounded(String text) {
+        return text.length() <= OBSERVED_TEXT ? text : text.substring(0, OBSERVED_TEXT);
+    }
+
+    private static ObjectNode scalars(JsonNode node) {
+        ObjectNode kept = JsonMapper.builder().build().createObjectNode();
+        if (!node.isObject()) {
+            return kept;
+        }
+        int fields = 0;
+        for (var entry : node.properties()) {
+            JsonNode value = entry.getValue();
+            if (fields >= OBSERVED_FIELDS || !value.isValueNode() || value.isNull()) {
+                continue;
+            }
+            fields++;
+            if (value.isString()) {
+                kept.put(bounded(entry.getKey()), bounded(value.asString()));
+            } else {
+                kept.set(bounded(entry.getKey()), value);
+            }
+        }
+        return kept;
     }
 
     @Override
