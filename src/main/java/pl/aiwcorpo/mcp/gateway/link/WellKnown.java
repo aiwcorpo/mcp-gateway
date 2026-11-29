@@ -15,6 +15,7 @@ public final class WellKnown {
 
     public static final String MANIFEST = "mcp-manifest";
     public static final String POLICY_DATA = "mcp-policy-data";
+    public static final String CONNECTOR_CONFIG = "mcp-connector-config";
 
     private static final Pattern PATH = Pattern.compile("^(/[A-Za-z0-9._~-]+){2,}$");
     private static final Pattern AUTHORITY_AND_PATH = Pattern.compile("^https?://[^/?#]*([^?#]*)", Pattern.CASE_INSENSITIVE);

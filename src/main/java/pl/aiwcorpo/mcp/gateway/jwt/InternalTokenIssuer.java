@@ -30,6 +30,7 @@ public final class InternalTokenIssuer {
 
     public static final String CALL = "call";
     public static final String POLICY_DATA = "policy-data";
+    public static final String CONNECTOR_CONFIG = "connector-config";
 
     private final SigningKeys keys;
     private final String issuer;
@@ -105,6 +106,14 @@ public final class InternalTokenIssuer {
     /** The push of policy data: {@code prv} is the revision of the body that goes with the token, not the revision this instance last read. */
     public String forPolicyData(String audience, String requestId, long revision) {
         return service(audience, requestId, POLICY_DATA, revision);
+    }
+
+    /**
+     * The push and the removal of the configuration of a foreign server at the connector: the service variant, {@code aud} the serverId of the path,
+     * {@code prv} the revision of the body (for the removal the last revision of the gateway).
+     */
+    public String forConnectorConfig(String audience, String requestId, long revision) {
+        return service(audience, requestId, CONNECTOR_CONFIG, revision);
     }
 
     private String service(String audience, String requestId, String use, long revision) {

@@ -135,6 +135,14 @@ gateway:
     policy-data-push-interval: ${MCP_SERVER_POLICY_DATA_PUSH_INTERVAL:60s}
     loop-poll: ${MCP_SERVER_LOOP_POLL:1s}
     refresh-interval: ${MCP_SERVER_REFRESH_INTERVAL:5s}
+  # The connector, through which every foreign server is reached. Without MCP_CONNECTOR_URL a foreign server cannot be added.
+  connector:
+    # Address without a trailing slash; a foreign server is at <url>/s/<serverId>/mcp. https with the ca trust unless plain http is allowed.
+    url: ${MCP_CONNECTOR_URL:}
+    # http to the connector; only in Compose, inside the Docker network of the gateway (the credential of a user travels this leg).
+    allow-plain-http: ${MCP_CONNECTOR_ALLOW_PLAIN_HTTP:false}
+    # How long the first catalog of a foreign server is waited for when one is added.
+    catalog-wait: ${MCP_CONNECTOR_CATALOG_WAIT:30s}
   registry:
     bootstrap-from-server: ${MCP_REGISTRY_BOOTSTRAP:false}
     definition-check-ttl: ${MCP_REGISTRY_DEFINITION_CHECK_TTL:30s}

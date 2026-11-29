@@ -3,6 +3,7 @@ package pl.aiwcorpo.mcp.gateway.link;
 import java.net.URI;
 import java.time.Duration;
 
+import pl.aiwcorpo.mcp.gateway.registry.ForeignRules;
 import pl.aiwcorpo.mcp.gateway.registry.ServerConfig;
 import pl.aiwcorpo.mcp.gateway.tls.ServerTls;
 
@@ -21,12 +22,42 @@ public record ConnectorEndpoint(URI base, boolean allowPlainHttp, Duration catal
 
     public static final ConnectorEndpoint NONE = new ConnectorEndpoint(null, false, Duration.ofSeconds(30));
 
+    /**
+     * The settings of the operator as an endpoint. An empty address means no connector. A setting that cannot work stops the start: an address
+     * that is not {@code https} (or {@code http} with the flag), has user info, a query, a fragment or a trailing slash, or that makes the
+     * address of the server with the longest id overflow the column {@code internal_url}.
+     */
+    public static ConnectorEndpoint of(String url, boolean allowPlainHttp, Duration catalogWait) {
+        if (url == null || url.isBlank()) {
+            return new ConnectorEndpoint(null, allowPlainHttp, catalogWait);
+        }
+        URI parsed;
+        try {
+            parsed = new URI(url.strip());
+        } catch (java.net.URISyntaxException e) {
+            throw new IllegalStateException("gateway.connector.url (MCP_CONNECTOR_URL) is not an address");
+        }
+        boolean https = "https".equalsIgnoreCase(parsed.getScheme());
+        boolean http = "http".equalsIgnoreCase(parsed.getScheme());
+        if ((!https && !http) || (http && !allowPlainHttp) || parsed.getHost() == null || parsed.getRawUserInfo() != null || parsed.getRawQuery() != null
+                || parsed.getRawFragment() != null || url.strip().endsWith("/")) {
+            throw new IllegalStateException("gateway.connector.url (MCP_CONNECTOR_URL) must be https (http only with MCP_CONNECTOR_ALLOW_PLAIN_HTTP) "
+                    + "without user info, query, fragment or a trailing slash");
+        }
+        ForeignRules.Startup startup = ForeignRules.startup(url.strip());
+        if (!startup.start()) {
+            throw new IllegalStateException("gateway.connector.url (MCP_CONNECTOR_URL) is too long: the address of the longest server id would be "
+                    + startup.length() + " characters, the limit is 255");
+        }
+        return new ConnectorEndpoint(parsed, allowPlainHttp, catalogWait);
+    }
+
     public boolean configured() {
         return base != null;
     }
 
     public URI internalUrl(String serverId) {
-        return URI.create(base + "/s/" + serverId + "/mcp");
+        return URI.create(base.toString() + "/s/" + serverId + "/mcp");
     }
 
     /** The trust of the leg to the connector, as the approved connection of a server that the clients of the gateway read it from. */

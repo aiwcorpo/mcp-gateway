@@ -46,6 +46,7 @@ public record GatewayProperties(
         @DefaultValue @Valid RateLimit rateLimit,
         @DefaultValue @Valid Registry registry,
         @DefaultValue @Valid Servers servers,
+        @DefaultValue @Valid Connector connector,
         /* Dev only: allows http for the IdP token endpoint (token exchange); never for the broker or servers. */
         @DefaultValue("false") boolean allowPlainHttp,
         @DefaultValue List<String> allowedOrigins,
@@ -291,6 +292,28 @@ public record GatewayProperties(
             if (loopPoll == null || loopPoll.compareTo(Duration.ofMillis(50)) < 0 || loopPoll.compareTo(Duration.ofSeconds(10)) > 0
                     || refreshInterval == null || refreshInterval.isNegative()) {
                 throw new IllegalArgumentException("gateway.servers.loop-poll must be between 50 ms and 10 s and refresh-interval not negative");
+            }
+        }
+    }
+
+    /**
+     * The connector, through which every foreign server is reached ({@code MCP_CONNECTOR_*}); without {@code url} a foreign server cannot be
+     * added. The leg from the gateway to the connector uses these settings and nothing a server's approved connection says.
+     */
+    public record Connector(
+            /*
+             * Address of the connector without a trailing slash, MCP_CONNECTOR_URL; a foreign server is at this address plus /s/<serverId>/mcp.
+             * https with the ca trust (the JVM trust store plus MCP_SERVER_TRUSTED_CAS) unless allowPlainHttp is set. Empty: no connector.
+             */
+            @DefaultValue("") String url,
+            /* http to the connector, MCP_CONNECTOR_ALLOW_PLAIN_HTTP: only in Compose, inside the network of the gateway; the credential of a user travels this leg. */
+            @DefaultValue("false") boolean allowPlainHttp,
+            /* How long the first catalog of a foreign server is waited for when one is added, MCP_CONNECTOR_CATALOG_WAIT. */
+            @DefaultValue("30s") Duration catalogWait) {
+
+        public Connector {
+            if (catalogWait == null || catalogWait.compareTo(Duration.ofSeconds(1)) < 0 || catalogWait.compareTo(Duration.ofMinutes(5)) > 0) {
+                throw new IllegalArgumentException("gateway.connector.catalog-wait (MCP_CONNECTOR_CATALOG_WAIT) must be between 1 s and 5 min");
             }
         }
     }

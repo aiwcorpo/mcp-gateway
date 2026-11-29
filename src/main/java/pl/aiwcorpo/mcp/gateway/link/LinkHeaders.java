@@ -10,8 +10,8 @@ import java.util.Map;
  */
 public final class LinkHeaders {
 
-    /** Which request: the MCP endpoint, the push of policy data or the pull of the manifest. */
-    public enum Request { MCP, POLICY_DATA, MANIFEST }
+    /** Which request: the MCP endpoint, the push of policy data, the push of a connector configuration or the pull of the manifest. */
+    public enum Request { MCP, POLICY_DATA, MANIFEST, CONNECTOR_CONFIG }
 
     private LinkHeaders() {
     }

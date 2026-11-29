@@ -57,10 +57,41 @@ public final class ServerTls {
     private static final String[] PROTOCOLS = {"TLSv1.3", "TLSv1.2"};
 
     private final X509ExtendedTrustManager caTrust;
+    private final String trustDigest;
 
     /** @param trustedCas a PEM file with CA certificates added to the trust store of the JVM, or null */
     public ServerTls(Path trustedCas) {
         this.caTrust = caTrust(trustedCas);
+        this.trustDigest = digestOf(trustedCas);
+    }
+
+    /**
+     * The digest the connector must report for its own bundle of CAs: SHA-256 of the sorted fingerprints of the certificates of
+     * {@code MCP_SERVER_TRUSTED_CAS} (each {@code sha256:<hex>} of the DER form), joined with a line feed. Without a bundle it is the digest of the
+     * empty list. The default trust store of the JVM is not part of it.
+     */
+    public String trustDigest() {
+        return trustDigest;
+    }
+
+    private static String digestOf(Path bundle) {
+        java.util.List<String> fingerprints = new java.util.ArrayList<>();
+        if (bundle != null) {
+            try {
+                for (Certificate certificate : read(bundle)) {
+                    fingerprints.add(ServerCertificate.fingerprintOf(certificate.getEncoded()));
+                }
+            } catch (IOException | CertificateException e) {
+                throw new IllegalStateException(bundle + " (MCP_SERVER_TRUSTED_CAS) cannot be read as certificates", e);
+            }
+        }
+        java.util.Collections.sort(fingerprints);
+        try {
+            return "sha256:" + java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(String.join("\n", fingerprints).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not available", e);
+        }
     }
 
     private static X509ExtendedTrustManager caTrust(Path bundle) {

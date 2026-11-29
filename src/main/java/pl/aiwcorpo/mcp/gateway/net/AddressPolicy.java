@@ -94,6 +94,7 @@ public final class AddressPolicy {
     private final boolean allowLoopback;
     private final Function<String, List<InetAddress>> resolver;
     private final List<Range> refused;
+    private final List<String> refusedEntries;
 
     /** @param allowLoopback the development stack only: the test servers listen on the loopback interface */
     public AddressPolicy(boolean allowLoopback) {
@@ -112,7 +113,29 @@ public final class AddressPolicy {
     public AddressPolicy(boolean allowLoopback, Function<String, List<InetAddress>> resolver, List<String> refused) {
         this.allowLoopback = allowLoopback;
         this.resolver = resolver;
-        this.refused = refused.stream().filter(entry -> !entry.isBlank()).map(Range::parse).toList();
+        this.refusedEntries = refused.stream().filter(entry -> !entry.isBlank()).toList();
+        this.refused = refusedEntries.stream().map(Range::parse).toList();
+    }
+
+    /** The same rule with more addresses and ranges refused, for a check that knows addresses the configuration does not list. */
+    public AddressPolicy plusRefused(List<String> more) {
+        List<String> all = new ArrayList<>(refusedEntries);
+        all.addAll(more);
+        return new AddressPolicy(allowLoopback, resolver, all);
+    }
+
+    /** The addresses and ranges the operator listed, as the entries were written. */
+    public List<String> refusedEntries() {
+        return refusedEntries;
+    }
+
+    /** The addresses {@code host} resolves to, as literals; a literal gives itself. Empty when the name does not resolve. */
+    public List<String> literalsOf(String host) {
+        Optional<byte[]> literal = parseLiteral(host);
+        if (literal.isPresent()) {
+            return List.of(format(literal.get()));
+        }
+        return resolver.apply(host).stream().map(address -> format(address.getAddress())).toList();
     }
 
     /** The entries of a comma-separated setting; blank entries are skipped. */

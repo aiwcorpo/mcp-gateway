@@ -387,6 +387,108 @@ public final class ServerLinks {
         }
     }
 
+    /** What the connector answered to the push of a configuration: {@code body} is the JSON of a {@code 200} or of a {@code 400}, null for other answers. */
+    public record ConfigPush(boolean reached, int status, JsonNode body, Failure failure) {
+        public boolean accepted() {
+            return reached && status == 200 && body != null;
+        }
+
+        /** The connector refused the body ({@code 400 config_rejected}); {@code body.reason} says why. */
+        public boolean rejected() {
+            return reached && status == 400;
+        }
+    }
+
+    /** What the connector answered to the pull of a manifest: the document, or the status and the error it answered with. */
+    public record ConnectorManifest(JsonNode manifest, int status, JsonNode error, Failure failure) {
+        public boolean ready() {
+            return failure == null && status == 200 && manifest != null;
+        }
+
+        /** {@code 503 catalog_pending}: the connector has not built the catalog yet. */
+        public boolean catalogPending() {
+            return failure == null && status == 503 && "catalog_pending".equals(error == null ? null : error.path("error").asString(null));
+        }
+    }
+
+    /**
+     * {@code POST} of the configuration of a foreign server to the connector, with the token of the purpose {@code connector-config} whose
+     * {@code prv} is the revision of the body. The leg uses the trust the operator set for the connector ({@code tlsMode}), never the connection of
+     * a server.
+     */
+    public ConfigPush pushConnectorConfig(Target target, String tlsMode, String serverId, long revision, JsonNode body) {
+        return sendConnectorConfig("POST", target, tlsMode, serverId, revision, body);
+    }
+
+    /** {@code DELETE} of the configuration; the connector answers {@code 204} also when it held nothing. */
+    public ConfigPush deleteConnectorConfig(Target target, String tlsMode, String serverId, long lastRevision) {
+        return sendConnectorConfig("DELETE", target, tlsMode, serverId, lastRevision, null);
+    }
+
+    private ConfigPush sendConnectorConfig(String method, Target target, String tlsMode, String serverId, long revision, JsonNode body) {
+        URI internalUrl = target.internalUrl();
+        if (checkAddress(internalUrl).isPresent()) {
+            return new ConfigPush(false, 0, null, Failure.ADDRESS_REFUSED);
+        }
+        String requestId = UuidV7.next();
+        String jwt = tokens.forConnectorConfig(serverId, requestId, revision);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(WellKnown.of(internalUrl, target.options(), WellKnown.CONNECTOR_CONFIG)).timeout(requestTimeout);
+        LinkHeaders.authentication(LinkHeaders.Request.CONNECTOR_CONFIG, target.options().jwtHeader(), jwt, null).forEach(builder::header);
+        builder.header("X-Request-Id", requestId).header("Accept", "application/json");
+        HttpRequest request = body == null ? builder.DELETE().build()
+                : builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
+        try {
+            long deadline = System.nanoTime() + requestTimeout.toNanos();
+            HttpResponse<InputStream> response = client(tlsMode, null).send(request, HttpResponse.BodyHandlers.ofInputStream());
+            byte[] answer = readBody(response, MAX_ACK_BYTES, deadline);
+            int status = response.statusCode();
+            boolean expected = body == null ? status == 204 : status == 200 || status == 400;
+            if (!expected) {
+                log.warn("the configuration of {} was answered with {} by the connector ({})", serverId, status, method);
+                return new ConfigPush(true, status, null, Failure.REJECTED);
+            }
+            JsonNode parsed = answer.length == 0 ? null : json.readTree(answer);
+            return new ConfigPush(true, status, parsed, null);
+        } catch (JacksonException | BoundedInputStream.LimitExceededException e) {
+            return new ConfigPush(true, 200, null, Failure.INVALID);
+        } catch (IOException e) {
+            log.warn("the configuration of {} not sent to the connector ({}): {}", serverId, method, describe(e));
+            return new ConfigPush(false, 0, null, tlsFailure(e) ? Failure.TLS_HANDSHAKE_FAILED : Failure.UNREACHABLE);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new ConfigPush(false, 0, null, Failure.UNREACHABLE);
+        }
+    }
+
+    /** {@code GET} of the manifest the connector built for a foreign server; no token is sent, the manifest is served openly (C14). */
+    public ConnectorManifest pullConnectorManifest(Target target, String tlsMode) {
+        URI internalUrl = target.internalUrl();
+        if (checkAddress(internalUrl).isPresent()) {
+            return new ConnectorManifest(null, 0, null, Failure.ADDRESS_REFUSED);
+        }
+        HttpRequest request = HttpRequest.newBuilder(WellKnown.of(internalUrl, target.options(), WellKnown.MANIFEST)).timeout(requestTimeout)
+                .header("X-Request-Id", UuidV7.next()).header("Accept", "application/json").GET().build();
+        try {
+            long deadline = System.nanoTime() + requestTimeout.toNanos();
+            HttpResponse<InputStream> response = client(tlsMode, null).send(request, HttpResponse.BodyHandlers.ofInputStream());
+            byte[] answer = readBody(response, MAX_MANIFEST_BYTES, deadline);
+            JsonNode parsed = answer.length == 0 ? null : json.readTree(answer);
+            int status = response.statusCode();
+            if (status == 200) {
+                return new ConnectorManifest(parsed, status, null, null);
+            }
+            return new ConnectorManifest(null, status, parsed, status == 503 || status == 409 ? null : Failure.REJECTED);
+        } catch (JacksonException | BoundedInputStream.LimitExceededException e) {
+            return new ConnectorManifest(null, 200, null, Failure.INVALID);
+        } catch (IOException e) {
+            log.warn("manifest of a foreign server not fetched from the connector: {}", describe(e));
+            return new ConnectorManifest(null, 0, null, tlsFailure(e) ? Failure.TLS_HANDSHAKE_FAILED : Failure.UNREACHABLE);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new ConnectorManifest(null, 0, null, Failure.UNREACHABLE);
+        }
+    }
+
     /** The class of a failure and what its root cause says, for the log: no address or secret is in either. */
     private static String describe(Throwable error) {
         Throwable root = error;
