@@ -128,7 +128,7 @@ public final class ServerChecks implements DisposableBean {
             for (ServerConfig config : store.configs()) {
                 present.add(config.serverId());
                 Instant last = lastLooked.get(config.serverId());
-                if (!config.enabled() || (last != null && Duration.between(last, now).compareTo(interval) < 0)) {
+                if ((!config.enabled() && !config.isForeign()) || (last != null && Duration.between(last, now).compareTo(interval) < 0)) {
                     continue;
                 }
                 if (inFlight.add(config.serverId())) {

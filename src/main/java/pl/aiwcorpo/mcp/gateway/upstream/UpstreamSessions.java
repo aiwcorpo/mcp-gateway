@@ -46,6 +46,10 @@ public class UpstreamSessions {
     private final Map<String, Connection> clients = new ConcurrentHashMap<>();
     private final java.util.function.Function<McpServer, StreamableHttpClient> clientFactory;
     private final java.util.function.Predicate<McpServer> policyDataPush;
+    private final java.util.function.Predicate<McpServer> configPush;
+    private final Map<String, Object> pushLocks = new ConcurrentHashMap<>();
+    private final Map<String, Long> pushGenerations = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> pushOutcomes = new ConcurrentHashMap<>();
     private final InternalTokenIssuer tokens;
     private final JsonMapper json;
     private final Duration idleTimeout;
@@ -66,8 +70,20 @@ public class UpstreamSessions {
     public UpstreamSessions(java.util.function.Function<McpServer, StreamableHttpClient> clientFactory,
                             java.util.function.Predicate<McpServer> policyDataPush, InternalTokenIssuer tokens,
                             JsonMapper json, Duration idleTimeout, Clock clock, String clientName, String clientVersion) {
+        this(clientFactory, policyDataPush, server -> false, tokens, json, idleTimeout, clock, clientName, clientVersion);
+    }
+
+    /**
+     * @param configPush pushes the connector configuration of a foreign server and says whether the connector took it: asked when the connector
+     *                   answers {@code 409 config_missing} (it lost the configuration with a restart) or {@code 503 connection_not_approved}
+     */
+    public UpstreamSessions(java.util.function.Function<McpServer, StreamableHttpClient> clientFactory,
+                            java.util.function.Predicate<McpServer> policyDataPush, java.util.function.Predicate<McpServer> configPush,
+                            InternalTokenIssuer tokens, JsonMapper json, Duration idleTimeout, Clock clock, String clientName,
+                            String clientVersion) {
         this.clientFactory = clientFactory;
         this.policyDataPush = policyDataPush;
+        this.configPush = configPush;
         this.tokens = tokens;
         this.json = json;
         this.idleTimeout = idleTimeout;
@@ -108,6 +124,22 @@ public class UpstreamSessions {
         if (!server.connectionApproved()) {
             throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no approved connection");
         }
+        long generation = pushGenerations.getOrDefault(server.serverId(), 0L);
+        try {
+            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, false);
+        } catch (ConfigMissing missing) {
+            // The one retry of the request, also for a lost session of tools/call: the connector refused before it did anything.
+            if (!repush(server, generation)) {
+                throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no configuration and it could not be pushed",
+                        CONFIG_MISSING);
+            }
+            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, true);
+        }
+    }
+
+    private JsonNode send(McpServer server, String conversationKey, GatewayUser user, String requestId, ObjectNode message, String tool,
+                          String resource, Credential credential, boolean repeatable, String risk, String action,
+                          java.util.function.BooleanSupplier admitted, boolean afterRepush) throws UpstreamException {
         StreamableHttpClient client = client(server);
         String key = key(server, conversationKey);
         // One deadline for the whole call: the requests it makes (initialize, a repetition after 409 or 404) share the upstream timeout.
@@ -121,7 +153,14 @@ public class UpstreamSessions {
                     session.protocolVersion(), credential, json.writeValueAsString(message));
             admit(server, admitted);
             UpstreamResponse response = client.post(next.get(), message.get("id"), deadline);
+            if (configMissing(server, response)) {
+                throw new ConfigMissing();
+            }
             if ((tool != null || resource != null) && policyDataStale(response)) {
+                if (afterRepush) {
+                    throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " is stale after the configuration was pushed",
+                            CONFIG_MISSING);
+                }
                 // The server holds no policy data or older than this instance's revision (C14): push the data and repeat the call once,
                 // whether or not the push was delivered (the vectors count two calls for a push that failed). It refused before it did
                 // anything, so repeating is safe whatever the tool does.
@@ -131,6 +170,9 @@ public class UpstreamSessions {
                 if (policyDataStale(response)) {
                     throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " is still stale after the push"
                             + (delivered ? "" : " (the push did not reach it)"));
+                }
+                if (configMissing(server, response)) {
+                    throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no configuration", CONFIG_MISSING);
                 }
             }
             if (response.status() == 404 && session.sessionId() != null) {
@@ -160,6 +202,48 @@ public class UpstreamSessions {
         }
     }
 
+    static final String CONFIG_MISSING = "config_missing";
+
+    /** Raised inside one pass of a request when the connector has no configuration for a foreign server; the caller pushes and goes once more. */
+    private static final class ConfigMissing extends UpstreamException {
+        ConfigMissing() {
+            super(Kind.UNAVAILABLE, "the connector holds no configuration", CONFIG_MISSING);
+        }
+    }
+
+    /**
+     * A foreign server whose connector answers 409 config_missing, or 503 connection_not_approved while the gateway holds the connection as
+     * approved. Any other kind of server gives the plain upstream failure.
+     */
+    private static boolean configMissing(McpServer server, UpstreamResponse response) {
+        if (!server.foreign() || response.message() == null) {
+            return false;
+        }
+        String error = response.message().path("error").asString(null);
+        return response.status() == 409 && CONFIG_MISSING.equals(error)
+                || response.status() == 503 && "connection_not_approved".equals(error) && server.connectionApproved();
+    }
+
+    /**
+     * One push at a time per server: requests that met the 409 together wait for the one that pushes and reuse its outcome. The sessions of the
+     * server are dropped because the connector does not know them after a restart.
+     */
+    private boolean repush(McpServer server, long seenGeneration) {
+        String serverId = server.serverId();
+        Object lock = pushLocks.computeIfAbsent(serverId, k -> new Object());
+        synchronized (lock) {
+            if (pushGenerations.getOrDefault(serverId, 0L) != seenGeneration) {
+                return pushOutcomes.getOrDefault(serverId, false);
+            }
+            boolean pushed = configPush.test(server);
+            policyDataPush.test(server);
+            sessions.keySet().removeIf(key -> key.startsWith(serverId + "|"));
+            pushOutcomes.put(serverId, pushed);
+            pushGenerations.merge(serverId, 1L, Long::sum);
+            return pushed;
+        }
+    }
+
     private static boolean policyDataStale(UpstreamResponse response) {
         return response.status() == 409 && response.message() != null && "policy_data_stale".equals(response.message().path("error").asString(null));
     }
@@ -169,6 +253,8 @@ public class UpstreamSessions {
         clients.remove(serverId);
         sessions.keySet().removeIf(key -> key.startsWith(serverId + "|"));
         serverVersions.remove(serverId);
+        pushGenerations.remove(serverId);
+        pushOutcomes.remove(serverId);
     }
 
     /**
@@ -244,6 +330,9 @@ public class UpstreamSessions {
         init.put("method", "initialize");
         UpstreamResponse response = client.post(new UpstreamRequest(tokens.forUser(server.serverId(), user, null, requestId),
                 requestId, null, null, null, json.writeValueAsString(init)), init.get("id"), deadline);
+        if (configMissing(server, response)) {
+            throw new ConfigMissing();
+        }
         check(response, server);
         JsonNode result = response.message() == null ? null : response.message().get("result");
         String version = result == null ? null : result.path("protocolVersion").asString(null);
@@ -282,6 +371,9 @@ public class UpstreamSessions {
         }
         if (status >= 500) {
             throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " answered " + status);
+        }
+        if (status == 409 && response.message() != null && CONFIG_MISSING.equals(response.message().path("error").asString(null))) {
+            throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " answered 409 config_missing", CONFIG_MISSING);
         }
         throw new UpstreamException(UpstreamException.Kind.PROTOCOL, server.serverId() + " answered " + status);
     }

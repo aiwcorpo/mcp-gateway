@@ -116,8 +116,9 @@ public class StreamableHttpClient {
             if (status == 202) {
                 return new UpstreamResponse(status, sessionId, null);
             }
-            if (status == 409) {
-                // The body of a 409 says whether it is policy_data_stale (C14): the gateway pushes its data and repeats the call once.
+            if (status == 409 || status == 503) {
+                // The body of a 409 says whether it is policy_data_stale (C14) or config_missing, that of a 503 whether it is connection_not_approved
+                // (a foreign server behind the connector): the gateway pushes and repeats the call once.
                 try {
                     return new UpstreamResponse(status, sessionId, json.readTree(body.readAllBytes()));
                 } catch (JacksonException e) {

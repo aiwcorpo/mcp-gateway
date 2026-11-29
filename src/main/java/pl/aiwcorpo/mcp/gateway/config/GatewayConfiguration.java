@@ -71,7 +71,9 @@ import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
 import pl.aiwcorpo.mcp.gateway.registry.DevBootstrap;
 import pl.aiwcorpo.mcp.gateway.registry.ForeignConnector;
 import pl.aiwcorpo.mcp.gateway.registry.ForeignServerAdmin;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignRegistration;
 import pl.aiwcorpo.mcp.gateway.registry.ServerAdmin;
+import pl.aiwcorpo.mcp.gateway.registry.ServerConfig;
 import pl.aiwcorpo.mcp.gateway.registry.ServerChecks;
 import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
 import pl.aiwcorpo.mcp.gateway.link.ConnectorEndpoint;
@@ -570,15 +572,17 @@ public class GatewayConfiguration {
 
     @Bean
     UpstreamSessions upstreamSessions(GatewayProperties properties, ServerLinks links, PolicyDataPusher policyData,
-                                      InternalTokenIssuer tokens, JsonMapper gatewayJson, Clock clock, OutboundTracing tracing) {
+                                      InternalTokenIssuer tokens, JsonMapper gatewayJson, Clock clock, OutboundTracing tracing,
+                                      RegistryStore store, ForeignConnector foreignConnector) {
         GatewayProperties.Upstream upstream = properties.upstream();
         return new UpstreamSessions(server -> new StreamableHttpClient(server.internalUrl(),
                 tracing.wrap(links.client(server.connection().tlsMode(), server.connection().fingerprint()), OutboundTracing.MCP_SERVER),
                 gatewayJson, upstream.timeout(),
                 upstream.maxResponseBytes(), () -> links.checkAddress(server.internalUrl()).map(refusal -> refusal.message()),
                 server.options().jwtHeader(), intermediaryAccess(links, server)),
-                policyData::push, tokens, gatewayJson, properties.sessions().upstreamIdleTimeout(), clock, properties.componentId(),
-                properties.version());
+                policyData::push, server -> store.config(server.serverId()).filter(ServerConfig::isForeign)
+                        .map(row -> foreignConnector.push(row).kind() == ForeignRegistration.Pushed.Kind.ACCEPTED).orElse(false),
+                tokens, gatewayJson, properties.sessions().upstreamIdleTimeout(), clock, properties.componentId(), properties.version());
     }
 
     /** The token of the intermediary of a server for the client of its MCP endpoint; none for a server without an intermediary. */
