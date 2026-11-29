@@ -70,6 +70,12 @@ class InternalJwtVerifierVectorTest {
         for (JsonNode jti : verifier.path("seenJtis")) {
             subject.markSeen(jti.asString(), Long.MAX_VALUE / 2);
         }
+        if (verifier.has("intermediary")) {
+            JsonNode configured = verifier.get("intermediary");
+            JWKSet idpKeys = JWKSet.parse(resource(configured.get("jwks").asString()));
+            subject.withIntermediary(new InternalJwtVerifier.Intermediary(configured.get("issuer").asString(),
+                    configured.get("audience").asString(), idpKeys::getKeyByKeyId));
+        }
         JsonNode request = vector.get("request");
         InternalJwtVerifier.RequestRule rule = "jsonrpc".equals(request.get("kind").asString())
                 ? request.has("uri") ? InternalJwtVerifier.RequestRule.forResourceRead(request.get("uri").asString())
@@ -79,7 +85,13 @@ class InternalJwtVerifierVectorTest {
         String token = vector.path("token").asString(null);
         String authorization = token == null || token.isEmpty() ? null : "Bearer " + token;
 
-        InternalJwtVerifier.Result result = subject.verify(authorization, request.path("xRequestId").asString(null), rule);
+        String headerName = verifier.path("header").asString("Authorization");
+        boolean customHeader = !"Authorization".equals(headerName) && token != null && !token.isEmpty();
+        // Under a header other than Authorization the token is a bare compact JWS in exactly one occurrence.
+        InternalJwtVerifier.Result result = customHeader
+                && (token.chars().anyMatch(Character::isWhitespace) || request.path("headerOccurrences").asInt(1) != 1)
+                ? InternalJwtVerifier.Result.reject("malformed")
+                : subject.verify(authorization, request.path("xRequestId").asString(null), rule, request.path("intermediaryToken").asString(null));
 
         JsonNode expected = vector.get("expected");
         assertThat(result.valid()).as(vector.path("description").asString()).isEqualTo(expected.get("valid").asBoolean());

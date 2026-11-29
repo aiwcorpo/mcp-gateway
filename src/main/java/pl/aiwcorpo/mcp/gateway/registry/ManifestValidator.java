@@ -36,6 +36,9 @@ public final class ManifestValidator {
     public static final String CREDENTIAL_TYPE_MISMATCH = "credential_type_mismatch";
     public static final String POLICIES_INVALID = "policies_invalid";
     public static final String RESOURCE_TYPES_INVALID = "resource_types_invalid";
+    public static final String PROMPTS_INVALID = "prompts_invalid";
+    public static final String RESOURCES_INVALID = "resources_invalid";
+    public static final String RESOURCE_TEMPLATES_INVALID = "resource_templates_invalid";
     public static final String NAMESPACE_CONFLICT = "namespace_conflict";
     public static final String ADAPTER_SOURCE_MISMATCH = "adapter_source_mismatch";
 
@@ -69,7 +72,7 @@ public final class ManifestValidator {
         for (JsonNode prompt : manifest.path("prompts")) {
             for (JsonNode rule : prompt.path("argumentRules")) {
                 if (pl.aiwcorpo.mcp.manifest.PatternGrammar.violation(rule.path("pattern").asString("")) != null) {
-                    out.add(new Rejection(null, "prompts-valid"));
+                    out.add(new Rejection(PROMPTS_INVALID, "prompts-valid"));
                 }
             }
         }
@@ -111,11 +114,14 @@ public final class ManifestValidator {
         return manifest.has("policies") ? fragmentErrors(manifest) : List.of(new Rejection(POLICIES_INVALID, "no policies"));
     }
 
-    private static String reasonOf(String rule) {
+    static String reasonOf(String rule) {
         return switch (rule) {
             case "credential-types-not-mixed" -> CREDENTIAL_TYPE_MISMATCH;
             case ManifestRules.RESOURCE_TYPES_VALID, ManifestRules.RESOURCE_TYPES_NAMESPACE, ManifestRules.RESOURCE_TYPES_DECLARED -> RESOURCE_TYPES_INVALID;
             case ManifestRules.POLICIES_HASH_MATCHES, ManifestRules.POLICIES_FILES_SORTED_UNIQUE -> POLICIES_INVALID;
+            case "prompts-valid", "prompt-placeholders-declared" -> PROMPTS_INVALID;
+            case "resources-valid", "resource-uri-scheme" -> RESOURCES_INVALID;
+            case "resource-templates-valid", "uri-template-level1", "uri-variables-bound" -> RESOURCE_TEMPLATES_INVALID;
             default -> null;
         };
     }

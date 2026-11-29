@@ -56,7 +56,7 @@ class ServerConnectionVectorsTest {
                 }
             }));
         }
-        assertThat(tests).hasSize(41);
+        assertThat(tests).hasSize(45);
         return tests;
     }
 
@@ -79,6 +79,10 @@ class ServerConnectionVectorsTest {
         JsonNode input = vector.path("input").path("createServer");
         JsonNode expected = vector.path("expected");
         String why = vector.path("description").asString();
+        if (input.has("manifest")) {
+            manifestReason(input.path("manifest").path("failedRule").asString(), expected, why);
+            return;
+        }
         ConnectionOptions options = new ConnectionOptions(input.path("wellKnownLocation").asString(null), null, null);
         String internalUrl = input.path("internalUrl").asString();
 
@@ -93,6 +97,13 @@ class ServerConnectionVectorsTest {
             assertThat(WellKnown.of(URI.create(internalUrl), options, WellKnown.MANIFEST).toString()).as(why)
                     .isEqualTo(expected.path("manifestPulledFrom").asString());
         }
+    }
+
+    private static void manifestReason(String failedRule, JsonNode expected, String why) {
+        String reason = ManifestValidator.reasonOf(failedRule);
+        assertThat(expected.path("error").asString()).as(why).isEqualTo("server_rejected");
+        assertThat(expected.path("reason").asString()).as(why).isEqualTo("manifest_invalid");
+        assertThat(reason).as(why).isEqualTo(expected.path("manifestReason").asString(null));
     }
 
     private void connectionOptionsView(JsonNode vector) {
