@@ -14,3 +14,17 @@ ALTER TABLE servers ADD COLUMN foreign_observation jsonb
     CHECK (foreign_observation IS NULL OR (jsonb_typeof(foreign_observation) = 'object' AND pg_column_size(foreign_observation) <= 8192));
 ALTER TABLE servers ADD CONSTRAINT servers_foreign_shape
     CHECK ((kind = 'foreign') = (foreign_config IS NOT NULL AND config_id IS NOT NULL));
+
+-- A foreign server may have prompts: the connector serves them, and each one waits for approval like any other entry. V17 forbade a
+-- pending prompt from the adapter source; the constraint has no name of its own, so it is found by what it says.
+DO $$
+DECLARE
+    forbidden text;
+BEGIN
+    SELECT conname INTO forbidden FROM pg_constraint
+    WHERE conrelid = 'registry_primitives'::regclass AND contype = 'c'
+      AND pg_get_constraintdef(oid) LIKE '%prompt%' AND pg_get_constraintdef(oid) LIKE '%adapter%';
+    IF forbidden IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE registry_primitives DROP CONSTRAINT %I', forbidden);
+    END IF;
+END $$;

@@ -585,7 +585,7 @@ public final class RegistryService {
             String type = switch (kind) {
                 case RESOURCE -> "resource";
                 case RESOURCE_TEMPLATE -> "resourceTemplate";
-                case PROMPT -> "prompt";
+                case PROMPT -> "adapter".equals(pending.source()) ? "adapterPrompt" : "prompt";
             };
             return pl.aiwcorpo.mcp.manifest.DefinitionHash.computePrimitive(type, json.writeValueAsString(pending.entry().path("definition")),
                     json.writeValueAsString(pending.entry()), system, json.writeValueAsString(credential)).equals(pending.hash());
