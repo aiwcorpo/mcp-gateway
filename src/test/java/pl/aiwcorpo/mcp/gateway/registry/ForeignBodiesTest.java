@@ -30,6 +30,20 @@ class ForeignBodiesTest {
     }
 
     @Test
+    void theStoredAddressIsTheNormalFormTheAddressCheckJudged() {
+        String[][] cases = {
+                {"HTTPS://Wiki.Corp.Local/mcp", "https://wiki.corp.local/mcp"},
+                {"http://0x7f.1/mcp", "http://127.0.0.1/mcp"},
+                {"http://0177.0.0.1/mcp", "http://127.0.0.1/mcp"},
+                {"http://127.1/mcp", "http://127.0.0.1/mcp"}};
+        for (String[] c : cases) {
+            var settings = ForeignBodies.addSettings(body("{\"system\":\"wiki\",\"foreignUrl\":\"" + c[0] + "\"," + AUTH + "}"), JSON);
+            assertThat(settings).as(c[0]).isPresent();
+            assertThat(settings.get().path("foreignUrl").asString()).as(c[0]).isEqualTo(c[1]);
+        }
+    }
+
+    @Test
     void aBodyThatIsNotOfTheShapeIsNotAnAdd() {
         for (String refused : new String[] {
                 "{\"foreignUrl\":\"https://wiki.corp.local/mcp\"," + AUTH + "}",

@@ -296,6 +296,11 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
             });
         } catch (RuntimeException e) {
             log.warn("{}: the row of a refused foreign server could not be removed: {}", config.serverId(), e.getClass().getName());
+        } finally {
+            if (original != null) {
+                // The address pointed at the connector for a moment; sessions opened then must not outlive the restored row.
+                dropSessions.accept(config.serverId());
+            }
         }
     }
 

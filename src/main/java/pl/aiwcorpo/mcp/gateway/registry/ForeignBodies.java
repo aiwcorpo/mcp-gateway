@@ -57,7 +57,8 @@ final class ForeignBodies {
             return Optional.empty();
         }
         ObjectNode settings = json.createObjectNode();
-        settings.put("foreignUrl", body.get("foreignUrl").asString());
+        // The normal form is what the address check judged; the raw text could denote another address to the connector's client.
+        settings.put("foreignUrl", ServerUrl.parse(body.get("foreignUrl").asString()).orElseThrow().uri().toString());
         settings.put("allowPlainHttp", body.path("allowPlainHttp").asBoolean(false));
         return fill(settings, body, json);
     }
