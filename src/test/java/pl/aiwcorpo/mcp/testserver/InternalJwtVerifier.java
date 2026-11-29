@@ -219,6 +219,13 @@ public final class InternalJwtVerifier {
                 return Result.reject("invalid_claims");
             }
         }
+        if (claims.has("prompt")) {
+            // Only the broker takes a prompt claim (resolve for a prompts/get of a foreign server), and then as the only one of the three.
+            boolean brokerResolve = rule.toolRule() == ToolRule.TOOL_OR_RESOURCE;
+            if (!brokerResolve || claims.has("tool") || claims.has("resource")) {
+                return Result.reject("invalid_claims");
+            }
+        }
         if (!issuer.equals(claims.path("iss").asString())) {
             return Result.reject("wrong_issuer");
         }
@@ -255,7 +262,7 @@ public final class InternalJwtVerifier {
         }
         switch (rule.toolRule()) {
             case TOOL_OR_RESOURCE -> {
-                if (tool == null && resource == null) {
+                if (tool == null && resource == null && !claims.has("prompt")) {
                     return Result.reject("tool_missing");
                 }
             }

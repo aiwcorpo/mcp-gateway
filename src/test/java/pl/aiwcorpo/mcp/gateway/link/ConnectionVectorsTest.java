@@ -64,6 +64,13 @@ class ConnectionVectorsTest {
                     Files.writeString(secrets.resolve("ref.json"), JSON.writeValueAsString(input.get("file")));
                 }
                 JsonNode request = input.path("request");
+                if ("discovery".equals(input.path("kind").asString(null))) {
+                    Optional<String> discovery = new BoundSecrets(secrets, JSON).discoveryRefusal("ref", request.path("foreignUrl").asString(),
+                            request.path("headerName").asString());
+                    assertThat(discovery.orElse("ok")).as(vector.document().path("description").asString())
+                            .isEqualTo(expected.path("ok").asBoolean() ? "ok" : expected.path("reason").asString());
+                    return;
+                }
                 Optional<String> refusal = new BoundSecrets(secrets, JSON).refusal("ref", URI.create(request.path("internalUrl").asString()),
                         request.path("allowPlainHttp").asBoolean(false), request.path("jwtHeader").asString(null));
                 assertThat(refusal.orElse("ok")).as(vector.document().path("description").asString())

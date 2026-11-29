@@ -34,6 +34,9 @@ public final class BoundSecrets {
     private static final Pattern CLIENT_ID = Pattern.compile("^[!-~]{1,255}$");
     private static final Pattern CLIENT_SECRET = Pattern.compile("^[!-~]{1,1024}$");
     private static final Pattern ORIGIN = Pattern.compile("^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$");
+    private static final Set<String> DISCOVERY_FIELDS = Set.of("kind", "foreignUrl", "headerName", "headerValue");
+    private static final Pattern DISCOVERY_URL = Pattern.compile("^https?://.{0,248}$");
+    private static final Pattern HEADER_VALUE = Pattern.compile("^[ -~]{1,1024}$");
     private static final Pattern RESOURCE = Pattern.compile("^https://[^#\\s]+$");
 
     /** Client credentials of an intermediary and the origins of {@code internalUrl} its token may be sent to. */
@@ -58,6 +61,14 @@ public final class BoundSecrets {
     public record Read(IntermediarySecret secret, String reason) {
         public boolean found() {
             return secret != null;
+        }
+    }
+
+    /** The header a foreign server needs for its lists, bound to the address it is sent to. */
+    public record DiscoverySecret(String foreignUrl, String headerName, String headerValue) {
+        @Override
+        public String toString() {
+            return "DiscoverySecret[foreignUrl=" + foreignUrl + ", headerName=" + headerName + "]";
         }
     }
 
@@ -90,6 +101,61 @@ public final class BoundSecrets {
         } catch (IOException | JacksonException e) {
             return new Read(null, Files.isReadable(file) ? "intermediary_secret_invalid" : "intermediary_secret_missing");
         }
+    }
+
+    /**
+     * The refusal of a request that names a discovery file: the file is missing, it is not valid (also a file of another kind), or it belongs to
+     * another address or header name. The value is compared by address byte for byte and by name without regard to case; empty when it fits.
+     */
+    public Optional<String> discoveryRefusal(String ref, String foreignUrl, String headerName) {
+        Path file = directory == null || ref == null || !REFERENCE.matcher(ref).matches() ? null : directory.resolve(ref + ".json");
+        if (file == null) {
+            return Optional.of("discovery_secret_missing");
+        }
+        JsonNode node;
+        try {
+            if (Files.size(file) > MAX_FILE_BYTES) {
+                return Optional.of("discovery_secret_invalid");
+            }
+            node = json.readTree(Files.readString(file, StandardCharsets.UTF_8));
+        } catch (NoSuchFileException e) {
+            return Optional.of("discovery_secret_missing");
+        } catch (IOException | JacksonException e) {
+            return Optional.of(Files.isReadable(file) ? "discovery_secret_invalid" : "discovery_secret_missing");
+        }
+        DiscoverySecret secret = discovery(node);
+        if (secret == null) {
+            return Optional.of("discovery_secret_invalid");
+        }
+        boolean bound = secret.foreignUrl().equals(foreignUrl) && secret.headerName().equalsIgnoreCase(headerName);
+        return bound ? Optional.empty() : Optional.of("discovery_secret_unbound");
+    }
+
+    /** The discovery secret a file holds, read again at each use; null when it is missing or not valid. Callers show only the name, never the value. */
+    public DiscoverySecret discovery(String ref) {
+        if (directory == null || ref == null || !REFERENCE.matcher(ref).matches()) {
+            return null;
+        }
+        Path file = directory.resolve(ref + ".json");
+        try {
+            return Files.size(file) > MAX_FILE_BYTES ? null : discovery(json.readTree(Files.readString(file, StandardCharsets.UTF_8)));
+        } catch (IOException | JacksonException e) {
+            return null;
+        }
+    }
+
+    private static DiscoverySecret discovery(JsonNode node) {
+        if (!node.isObject() || !"discovery".equals(node.path("kind").asString(null))
+                || !node.propertyNames().stream().allMatch(DISCOVERY_FIELDS::contains)) {
+            return null;
+        }
+        String foreignUrl = text(node, "foreignUrl", DISCOVERY_URL, 255);
+        String headerName = node.path("headerName").asString(null);
+        String headerValue = text(node, "headerValue", HEADER_VALUE, 1024);
+        if (foreignUrl == null || headerValue == null || headerName == null || !HeaderNames.allowed(headerName, HeaderNames.Use.DISCOVERY)) {
+            return null;
+        }
+        return new DiscoverySecret(foreignUrl, headerName, headerValue);
     }
 
     private static Read parse(JsonNode node) {

@@ -61,6 +61,9 @@ class InternalJwtVerifierVectorTest {
     private void check(Path file) throws IOException, ParseException, URISyntaxException {
         JsonNode vector = JSON.readTree(Files.readString(file));
         JsonNode verifier = vector.get("verifier");
+        // The receiver of the connector (one process for many servers, aud bound to the path /s/<serverId>/) is the connector's; this server is a native one.
+        org.junit.jupiter.api.Assumptions.assumeFalse("connector".equals(verifier.path("receiverMode").asString("native")),
+                "receiver mode connector belongs to the connector");
         JWKSet jwks = JWKSet.parse(resource(verifier.get("jwks").asString()));
         Clock clock = Clock.fixed(Instant.parse(verifier.get("now").asString()), ZoneOffset.UTC);
         InternalJwtVerifier subject = new InternalJwtVerifier(verifier.get("issuer").asString(),

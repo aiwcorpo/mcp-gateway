@@ -253,8 +253,7 @@ public final class ServerChecks implements DisposableBean {
             }
             String statusNow = before.connectionApproved() || !ServerConfig.CONNECTED.equals(finalStatus) ? finalStatus
                     : ServerConfig.PENDING_APPROVAL;
-            ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), before.credential(), before.enabled(),
-                    before.adapter(), before.allowPlainHttp(), statusNow, now, finalError, connection, pending, before.options());
+            ServerConfig after = before.withState(statusNow, now, finalError, connection, pending);
             if (!sameObservation(before, after)) {
                 tx.saveState(after);
                 changed[0] = true;

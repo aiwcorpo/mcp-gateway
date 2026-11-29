@@ -122,6 +122,10 @@ public final class ServerAdmin {
         settings.set("credential", credentialView(config.credential()));
         settings.put("enabled", config.enabled());
         settings.put("adapter", config.adapter());
+        if (config.isForeign()) {
+            settings.put("kind", ServerConfig.KIND_FOREIGN);
+            settings.set("foreign", config.foreign().settings());
+        }
         ConnectionOptions options = config.options();
         if (options.wellKnownUnderPath()) {
             settings.put("wellKnownLocation", options.wellKnownLocation());
@@ -153,6 +157,13 @@ public final class ServerAdmin {
         }
         if (options.hasIntermediary()) {
             intermediaryView(node.putObject("intermediary"), config.serverId(), options.intermediaryRef());
+        }
+        if (config.isForeign()) {
+            node.put("kind", ServerConfig.KIND_FOREIGN);
+            ObjectNode foreign = node.putObject("foreign");
+            foreign.put("foreignUrl", config.foreign().foreignUrl());
+            foreign.put("allowPlainHttp", config.foreign().allowPlainHttp());
+            foreign.put("authMode", config.foreign().authMode());
         }
         node.put("status", config.status());
         node.put("lastCheckedAt", seconds(config.lastCheckedAt()));
@@ -212,7 +223,9 @@ public final class ServerAdmin {
         node.put("required", credential.required());
         ArrayNode types = node.putArray("acceptedTypes");
         credential.acceptedTypes().forEach(types::add);
-        node.put("type", credential.type());
+        if (credential.type() != null) {
+            node.put("type", credential.type());
+        }
         return node;
     }
 
@@ -291,6 +304,12 @@ public final class ServerAdmin {
                     + " is the name of a platform component");
         }
         boolean adapter = "adapter".equals(manifest.path("source").asString(null));
+        if (adapter) {
+            // The audit event names the server only when the system has the shape of one: it is read from a manifest that anyone at the address writes.
+            audit.emit(base(requestId, administrator, SYSTEM_ID.matcher(system).matches() ? "mcp-" + system : null).reason("manifest_invalid")
+                    .outcome("denied"));
+            return Outcome.manifestRejected("a manifest of an adapter is registered with createForeignServer", adapterRefusal(manifest));
+        }
         ServerConfig.Credential credential = given.orElseGet(() -> derived(manifest));
         Outcome<Item> consistent = credentialConsistent(credential);
         if (!consistent.succeeded() && consistent.status() == Outcome.Status.REJECTED) {
@@ -333,6 +352,11 @@ public final class ServerAdmin {
         return written;
     }
 
+    /** The manifest reason of a createServer whose manifest has {@code source: adapter}: a foreign server is registered as one, not by its address. */
+    static String adapterRefusal(JsonNode manifest) {
+        return "adapter".equals(manifest.path("source").asString(null)) ? ManifestValidator.ADAPTER_REQUIRES_FOREIGN_REGISTRATION : null;
+    }
+
     /** The administrator named a system and the manifest claims another one (vectors server-connection/add-expected-system-*). */
     static boolean systemMismatch(String expectedSystem, String manifestSystem) {
         return expectedSystem != null && !expectedSystem.equals(manifestSystem);
@@ -348,13 +372,13 @@ public final class ServerAdmin {
     }
 
     /** The credential settings of a server that was added without them: what its manifest says it accepts. */
-    private static ServerConfig.Credential derived(JsonNode manifest) {
+    static ServerConfig.Credential derived(JsonNode manifest) {
         JsonNode credential = manifest.path("credential");
         Set<String> accepted = new LinkedHashSet<>();
         credential.path("acceptedTypes").forEach(type -> accepted.add(type.asString()));
         if (accepted.isEmpty()) {
-            // A system that needs no credential accepts none; the settings still need a type (it is the default of the system).
-            accepted.add("user-secret");
+            // A system that needs no credential accepts none and has no default type.
+            return new ServerConfig.Credential(false, List.of(), null);
         }
         return new ServerConfig.Credential(credential.path("required").asBoolean(true), List.copyOf(accepted), accepted.iterator().next());
     }
@@ -369,6 +393,10 @@ public final class ServerAdmin {
         if (credential.acceptedTypes().contains("service-account") && credential.acceptedTypes().size() > 1) {
             // context.credentialType is one default type: a mixed set would hide a service account from the rules about it (CC-168).
             return Outcome.rejected("credential_types_mixed", "acceptedTypes mixes service-account with user types");
+        }
+        if (credential.acceptedTypes().isEmpty()) {
+            return credential.type() == null && !credential.required() ? Outcome.ok(null)
+                    : Outcome.rejected("credential_type_not_accepted", "a credential without types is not required and has no type");
         }
         if (!credential.acceptedTypes().contains(credential.type())) {
             return Outcome.rejected("credential_type_not_accepted", "type must be one of acceptedTypes");
@@ -423,9 +451,7 @@ public final class ServerAdmin {
                     return Outcome.rejected(optionsRefusal.get(), "the connection options of the server are not accepted");
                 }
             }
-            ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), credential, enabled, before.adapter(),
-                    before.allowPlainHttp(), before.status(), before.lastCheckedAt(), before.lastError(), before.connection(),
-                    before.pendingConnection(), options);
+            ServerConfig after = before.withSettings(credential, enabled, options);
             if (!before.options().equals(options)) {
                 optionsAfter[0] = options;
             }
@@ -486,9 +512,7 @@ public final class ServerAdmin {
             ServerConfig.PendingConnection pending = before.pendingConnection();
             ServerConfig.Connection connection = new ServerConfig.Connection(tlsMode, fingerprint, pending.subject(), pending.issuer(),
                     pending.sans(), pending.notAfter(), administrator.sub(), now.truncatedTo(ChronoUnit.MILLIS));
-            ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), before.credential(), before.enabled(),
-                    before.adapter(), before.allowPlainHttp(), before.status(), before.lastCheckedAt(), before.lastError(), connection, null,
-                    before.options());
+            ServerConfig after = before.withState(before.status(), before.lastCheckedAt(), before.lastError(), connection, null);
             tx.saveState(after);
             replaced[0] = before.connection();
             return Outcome.ok(after);

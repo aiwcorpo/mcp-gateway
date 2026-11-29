@@ -93,7 +93,7 @@ class PolicyDataVectorsTest {
         }
         assertThat(tests).hasSize(17);
         assertThat(revisionVectors).isEqualTo(2);
-        assertThat(agentVectors).isEqualTo(4);
+        assertThat(agentVectors).isEqualTo(17);
         return tests;
     }
 

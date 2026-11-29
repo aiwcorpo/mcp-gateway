@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
@@ -52,11 +53,12 @@ class ServerConnectionVectorsTest {
                     case "addSystem" -> addSystem(document);
                     case "createServer" -> createServer(document);
                     case "connectionOptionsView" -> connectionOptionsView(document);
+                    case "deriveCredential" -> deriveCredential(document);
                     default -> throw new AssertionError("unknown kind in " + vector.name());
                 }
             }));
         }
-        assertThat(tests).hasSize(45);
+        assertThat(tests).hasSize(56);
         return tests;
     }
 
@@ -68,8 +70,10 @@ class ServerConnectionVectorsTest {
     private void emission(JsonNode vector) {
         JsonNode input = vector.path("input").path("emission");
         String version = "broker".equals(input.path("receiver").asString()) ? text(input.get("confirmedBrokerVersion")) : text(input.get("contractsVersion"));
-        assertThat(pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion.supportsNewClaims(version)).as(vector.path("description").asString())
-                .isEqualTo(vector.path("expected").path("emit").asBoolean());
+        boolean connectorClaim = Set.of("prompt", "connector-config").contains(input.path("claim").asString(""));
+        boolean supported = connectorClaim ? pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion.supportsConnectorClaims(version)
+                : pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion.supportsNewClaims(version);
+        assertThat(supported).as(vector.path("description").asString()).isEqualTo(vector.path("expected").path("emit").asBoolean());
     }
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -79,6 +83,12 @@ class ServerConnectionVectorsTest {
         JsonNode input = vector.path("input").path("createServer");
         JsonNode expected = vector.path("expected");
         String why = vector.path("description").asString();
+        if (input.path("manifest").has("source")) {
+            assertThat(expected.path("error").asString()).as(why).isEqualTo("server_rejected");
+            assertThat(expected.path("reason").asString()).as(why).isEqualTo("manifest_invalid");
+            assertThat(ServerAdmin.adapterRefusal(input.path("manifest"))).as(why).isEqualTo(expected.path("manifestReason").asString());
+            return;
+        }
         if (input.has("manifest")) {
             manifestReason(input.path("manifest").path("failedRule").asString(), expected, why);
             return;
@@ -112,19 +122,41 @@ class ServerConnectionVectorsTest {
         String why = vector.path("description").asString();
         ConnectionOptions options = new ConnectionOptions(input.path("wellKnownLocation").asString(null), input.path("jwtHeader").asString(null),
                 input.path("intermediary").path("credentialRef").asString(null));
+        ForeignServer foreign = null;
+        if ("foreign".equals(input.path("kind").asString(null))) {
+            ObjectNode settings = JSON.createObjectNode().put("foreignUrl", "https://wiki.corp.local/mcp").put("allowPlainHttp", false);
+            settings.putObject("auth").put("mode", "none");
+            foreign = new ForeignServer(settings, "3f0c2a9e-4d4b-4c51-9a53-1e0f0c7d2b11", 1L, null, null);
+        }
         ServerAdmin admin = new ServerAdmin(null, null, null, null, new AddressPolicy(false), null, new AuditLog(), "mcp-gateway", JSON, Clock.systemUTC(),
                 Duration.ZERO, id -> { }, new IntermediaryTokens(BoundSecrets.unconfigured(JSON), new AddressPolicy(false), null, JSON));
         ServerConfig config = new ServerConfig("mcp-gateway-test", "jira", URI.create("https://gateway.corp.local/jira/mcp"),
-                new ServerConfig.Credential(false, List.of(), "none"), true, false, false, ServerConfig.PENDING_APPROVAL, null, null, null, null, options);
+                new ServerConfig.Credential(false, List.of(), "none"), true, false, false, ServerConfig.PENDING_APPROVAL, null, null, null, null, options, foreign);
 
         ObjectNode view = admin.view(config);
 
-        for (String field : List.of("wellKnownLocation", "jwtHeader", "intermediary")) {
+        for (String field : List.of("wellKnownLocation", "jwtHeader", "intermediary", "kind")) {
             assertThat(view.has(field)).as(why + " " + field).isEqualTo(expected.has(field));
             if (expected.has(field)) {
                 assertThat(view.get(field)).as(why + " " + field).isEqualTo(expected.get(field));
             }
         }
+    }
+
+    /** The credential of the registry derived from the manifest of a server: no type for a server that needs none, else the first accepted type. */
+    private void deriveCredential(JsonNode vector) {
+        JsonNode input = vector.path("input").path("deriveCredential");
+        JsonNode manifest = JSON.createObjectNode().set("credential", input);
+
+        ServerConfig.Credential derived = ServerAdmin.derived(manifest);
+
+        ObjectNode shown = JSON.createObjectNode();
+        shown.put("required", derived.required());
+        shown.putArray("acceptedTypes").addAll(derived.acceptedTypes().stream().map(JSON::valueToTree).map(JsonNode.class::cast).toList());
+        if (derived.type() != null) {
+            shown.put("type", derived.type());
+        }
+        assertThat(shown).as(vector.path("description").asString()).isEqualTo(vector.path("expected"));
     }
 
     private void addSystem(JsonNode vector) {

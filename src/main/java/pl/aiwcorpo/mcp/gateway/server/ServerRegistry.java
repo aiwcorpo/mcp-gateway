@@ -47,6 +47,14 @@ public final class ServerRegistry {
     /** Tools that have only a pending entry (never approved): known to the registry, answered with tool_disabled (CC-178). */
     private volatile Map<String, Map<String, ToolDefinition>> unapproved = Map.of();
     private volatile io.micrometer.core.instrument.MeterRegistry meters;
+    /** The trust of the leg from the gateway to the connector, which every foreign server uses instead of its own connection. */
+    private volatile ServerConfig.Connection connectorTrust = new ServerConfig.Connection("ca", null, null, null, List.of(), null, null, null);
+
+    public void useConnector(pl.aiwcorpo.mcp.gateway.link.ConnectorEndpoint endpoint) {
+        if (endpoint.configured()) {
+            this.connectorTrust = endpoint.trust();
+        }
+    }
 
     /** Entries that are not served for a reason of their own are counted here (fail-closed, with a log line). */
     public void bindTo(io.micrometer.core.instrument.MeterRegistry registry) {
@@ -106,7 +114,8 @@ public final class ServerRegistry {
             waitingByServer.put(config.serverId(), Map.copyOf(waiting));
             built.put(config.serverId(), new McpServer(config.serverId(), config.system(), config.internalUrl(),
                     state == null ? "0.0.0" : state.version(), config.enabled() && (state == null || state.manifestAccepted()),
-                    credential(config), Map.copyOf(tools), config.adapter(), config.connection(), primitives(state), config.options()));
+                    credential(config), Map.copyOf(tools), config.adapter(), config.isForeign() ? connectorTrust : config.connection(),
+                    primitives(state), config.options(), config.isForeign(), config.connectionApproved()));
         });
         this.servers = Map.copyOf(built);
         this.unapproved = Map.copyOf(waitingByServer);

@@ -41,6 +41,8 @@ public final class ManifestValidator {
     public static final String RESOURCE_TEMPLATES_INVALID = "resource_templates_invalid";
     public static final String NAMESPACE_CONFLICT = "namespace_conflict";
     public static final String ADAPTER_SOURCE_MISMATCH = "adapter_source_mismatch";
+    public static final String ADAPTER_REQUIRES_FOREIGN_REGISTRATION = "adapter_requires_foreign_registration";
+    public static final String FOREIGN_MANIFEST_MISMATCH = "foreign_manifest_mismatch";
 
     /** A refusal; {@code reason} is a value of {@code ManifestRejected.reason} or null for the older kinds (schema, rule, binding). */
     public record Rejection(String reason, String message) {
@@ -121,7 +123,8 @@ public final class ManifestValidator {
             case ManifestRules.POLICIES_HASH_MATCHES, ManifestRules.POLICIES_FILES_SORTED_UNIQUE -> POLICIES_INVALID;
             case "prompts-valid", "prompt-placeholders-declared" -> PROMPTS_INVALID;
             case "resources-valid", "resource-uri-scheme" -> RESOURCES_INVALID;
-            case "resource-templates-valid", "uri-template-level1", "uri-variables-bound" -> RESOURCE_TEMPLATES_INVALID;
+            case "resource-templates-valid", "uri-template-level1", "uri-variables-bound", ManifestRules.ADAPTER_VARIABLE_PATTERN_TRAVERSAL,
+                    ManifestRules.ADAPTER_TEMPLATE_AUTHORITY_FIXED -> RESOURCE_TEMPLATES_INVALID;
             default -> null;
         };
     }
