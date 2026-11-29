@@ -168,8 +168,10 @@ class ForeignConnectorLinkTest {
 
         java.nio.file.Files.writeString(secrets.resolve("wiki-discovery.json"), "{\"kind\":\"discovery\",\"foreignUrl\":\"http://other.corp.local/mcp\","
                 + "\"headerName\":\"Api-Key\",\"headerValue\":\"test-header-value-0001\"}");
-        gate.push(row(USER_SECRET, discovery));
-        assertThat(JSON.readTree(seen.get(1).body()).has("discovery")).as("a file bound to another address sends nothing").isFalse();
+        ForeignRegistration.Pushed unbound = gate.push(row(USER_SECRET, discovery));
+        assertThat(unbound.kind()).as("a file bound to another address stops the push").isEqualTo(ForeignRegistration.Pushed.Kind.REJECTED);
+        assertThat(unbound.reason()).isEqualTo("discovery_unavailable");
+        assertThat(seen).as("nothing was sent").hasSize(1);
     }
 
     @Test
