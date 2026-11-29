@@ -65,6 +65,8 @@ public final class GatewayTestEnvironment {
     public final Path serverCas;
     /** MCP_BOUND_SECRETS_DIR of the gateway under test: the files of intermediaries that a test writes and removes. */
     public final Path boundSecrets;
+    /** The connector of the gateway under test (MCP_CONNECTOR_URL), plain http on the loopback interface. */
+    public final ConnectorStub connector;
     private final java.util.Map<Integer, String> fingerprints = new java.util.concurrent.ConcurrentHashMap<>();
     /** Client TLS identities for the admin API: the BFF, another component of the internal CA, a foreign CA. */
     public final SSLContext bffTls;
@@ -101,6 +103,7 @@ public final class GatewayTestEnvironment {
         Path confluenceKeystore = pki.issue("confluence.p12", "mcp-confluence", List.of("127.0.0.1", "localhost"), true, false);
         serverCas = pki.caPem("server-cas");
         boundSecrets = Files.createDirectory(dir.resolve("bound-secrets"));
+        connector = new ConnectorStub();
         Path bffKeystore = pki.issue("bff.p12", "mcp-portal-bff", List.of(), false, true);
         Path scraperKeystore = pki.issue("scraper.p12", "mcp-prometheus", List.of(), false, true);
         Path opensearchKeystore = pki.issue("opensearch.p12", "mcp-opensearch", List.of("127.0.0.1", "localhost"), true, false);
@@ -419,6 +422,9 @@ public final class GatewayTestEnvironment {
         registry.add("gateway.servers.trusted-cas", serverCas::toString);
         registry.add("gateway.servers.allow-loopback", () -> "true");
         registry.add("gateway.servers.bound-secrets-dir", boundSecrets::toString);
+        registry.add("gateway.connector.url", connector::url);
+        registry.add("gateway.connector.allow-plain-http", () -> "true");
+        registry.add("gateway.connector.catalog-wait", () -> "1s");
         registry.add("gateway.servers.loop-poll", () -> "200ms");
         registry.add("gateway.servers.refresh-interval", () -> "0s");
         // The shared context takes the manifests of the servers once, at start (TestServers); a server added later by a test waits for its own
