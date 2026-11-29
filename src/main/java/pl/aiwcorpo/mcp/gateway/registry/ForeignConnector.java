@@ -183,7 +183,7 @@ public final class ForeignConnector implements ForeignRegistration.Gate {
         int fields = 0;
         for (var entry : node.properties()) {
             JsonNode value = entry.getValue();
-            if (fields >= OBSERVED_FIELDS || !value.isValueNode() || value.isNull()) {
+            if (fields >= OBSERVED_FIELDS || !value.isValueNode()) {
                 continue;
             }
             fields++;
