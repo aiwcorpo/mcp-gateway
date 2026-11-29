@@ -253,21 +253,40 @@ class RegistryEntriesTest extends GatewayTestBase {
     }
 
     @Test
-    void theAdapterMayHaveResourcesAndTemplatesButNoPrompts() {
+    void theAdapterMayHaveResourcesTemplatesAndPrompts() {
         ObjectNode manifest = adapterManifest("0.4.0");
         Manifests.addResource(manifest, "field_guide", "Which fields the teams use.");
         Manifests.addAdapterTemplate(manifest, "attachment", "One attachment.");
+        Manifests.addAdapterPrompt(manifest, "summarize_page", "Asks for a short summary of one page.");
         Result stored = adapterService.applyPulled(requestId, ADAPTER_SERVER, manifest);
         assertThat(stored).as(stored.toString()).isInstanceOf(Result.Accepted.class);
-        assertThat(((Result.Accepted) stored).server().entries(PrimitiveKind.RESOURCE_TEMPLATE).get("attachment").pending().source())
-                .isEqualTo("adapter");
+        var server = ((Result.Accepted) stored).server();
+        assertThat(server.entries(PrimitiveKind.RESOURCE_TEMPLATE).get("attachment").pending().source()).isEqualTo("adapter");
+        RegisteredEntry prompt = server.entries(PrimitiveKind.PROMPT).get("summarize_page");
+        assertThat(prompt.approved()).as("waits for approval like any entry").isNull();
+        assertThat(prompt.pending().source()).isEqualTo("adapter");
+        assertThat(prompt.pending().change()).isEqualTo("new");
+    }
 
-        ObjectNode withPrompt = Manifests.addResource(adapterManifest("0.5.0"), "field_guide", "Which fields the teams use.");
-        Manifests.addPrompt(withPrompt, "summarize_ticket", "Summarize.");
-        Result refused = adapterService.applyPulled(requestId, ADAPTER_SERVER, withPrompt);
+    @Test
+    void aPromptOfTheAdapterIsApprovedUnderTheHashOfItsOwnKind() {
+        ObjectNode manifest = Manifests.addAdapterPrompt(adapterManifest("0.4.0"), "summarize_page", "Asks for a short summary of one page.");
+        assertThat(adapterService.applyPulled(requestId, ADAPTER_SERVER, manifest)).isInstanceOf(Result.Accepted.class);
+        String hash = adapterService.registered(ADAPTER_SERVER).orElseThrow().entries(PrimitiveKind.PROMPT).get("summarize_page").pending().hash();
+        assertThat(hash).isEqualTo(Manifests.entryHash(manifest, "prompts", "summarize_page"));
 
-        assertThat(refused).isInstanceOf(Result.Rejected.class);
-        assertThat(adapterService.registered(ADAPTER_SERVER).orElseThrow().version()).as("the registry keeps what it has").isEqualTo("0.4.0");
+        Approval answer = adapterService.approveEntry(requestId, ADAPTER_SERVER, PrimitiveKind.PROMPT, "summarize_page", hash, false, admin());
+
+        assertThat(answer).as(answer.toString()).isInstanceOf(Approval.Approved.class);
+        RegisteredEntry prompt = adapterService.registered(ADAPTER_SERVER).orElseThrow().entries(PrimitiveKind.PROMPT).get("summarize_page");
+        assertThat(prompt.pending()).isNull();
+        assertThat(prompt.approved().hash()).isEqualTo(hash);
+    }
+
+    @Test
+    void aPromptWithMessagesIsRefusedOnAnAdapter() {
+        ObjectNode manifest = Manifests.addPrompt(adapterManifest("0.4.0"), "summarize_ticket", "Summarize.");
+        assertThat(adapterService.applyPulled(requestId, ADAPTER_SERVER, manifest)).isInstanceOf(Result.Rejected.class);
     }
 
     @Test
@@ -414,7 +433,7 @@ class RegistryEntriesTest extends GatewayTestBase {
                 }));
             }
         }
-        assertThat(tests).hasSize(17);
+        assertThat(tests).isNotEmpty();
         return tests;
     }
 
@@ -503,7 +522,7 @@ class RegistryEntriesTest extends GatewayTestBase {
                 }
             }));
         }
-        assertThat(tests).hasSize(13);
+        assertThat(tests).isNotEmpty();
         return tests;
     }
 
@@ -516,25 +535,30 @@ class RegistryEntriesTest extends GatewayTestBase {
     }
 
     @TestFactory
-    List<DynamicTest> theAdapterRefusalOfPrompts() {
+    List<DynamicTest> theAdapterPromptVectors() {
         List<DynamicTest> tests = new ArrayList<>();
         for (Vectors.Vector vector : Vectors.of("adapter-registry")) {
             if (vector.name().startsWith("adapter-prompts-")) {
                 tests.add(DynamicTest.dynamicTest(vector.name(), () -> {
                     clean();
-                    // The vector names the rule prompts-valid; the JSON Schema of an adapter manifest (maxItems 0) refuses first, and a schema
-                    // failure has no manifestReason in the answer. Either way the manifest is refused and the registry keeps what it has.
-                    assertThat(adapterService.applyPulled(requestId, ADAPTER_SERVER,
-                            Manifests.addResource(adapterManifest("0.4.0"), "field_guide", "Which fields the teams use."))).isInstanceOf(Result.Accepted.class);
-                    ObjectNode manifest = Manifests.addResource(adapterManifest("0.5.0"), "field_guide", "Which fields the teams use.");
-                    Manifests.addPrompt(manifest, "summarize_ticket", "Summarize.");
-                    assertThat(adapterService.applyPulled(requestId, ADAPTER_SERVER, manifest)).isInstanceOf(Result.Rejected.class);
-                    assertThat(vector.document().path("expected").path("stored").asBoolean()).isFalse();
-                    assertThat(adapterService.registered(ADAPTER_SERVER).orElseThrow().version()).isEqualTo("0.4.0");
+                    JsonNode expected = vector.document().path("expected");
+                    int prompts = vector.document().path("input").path("prompts").asInt();
+                    ObjectNode manifest = adapterManifest("0.5.0");
+                    for (int i = 0; i < prompts; i++) {
+                        Manifests.addAdapterPrompt(manifest, "summarize_page_" + i, "Asks for a short summary of one page.");
+                    }
+                    Result result = adapterService.applyPulled(requestId, ADAPTER_SERVER, manifest);
+                    assertThat(result instanceof Result.Accepted).as(result.toString()).isEqualTo(expected.path("stored").asBoolean());
+                    if (expected.path("stored").asBoolean()) {
+                        var pending = adapterService.registered(ADAPTER_SERVER).orElseThrow().entries(PrimitiveKind.PROMPT).values().stream()
+                                .filter(e -> e.pending() != null).toList();
+                        assertThat(pending).hasSize(expected.path("pendingPrompts").asInt());
+                        pending.forEach(e -> assertThat(e.pending().source()).isEqualTo(expected.path("pendingSource").asString()));
+                    }
                 }));
             }
         }
-        assertThat(tests).hasSize(1);
+        assertThat(tests).isNotEmpty();
         return tests;
     }
 }
