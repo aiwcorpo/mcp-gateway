@@ -149,7 +149,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
         }
         ForeignRegistration.Result result = registration(requestId).add(system, settings.get());
         if (result.status() == 201) {
-            return stored(requestId, result, administrator, false);
+            return stored(requestId, result, administrator, null);
         }
         return answer(requestId, serverId, result, administrator);
     }
@@ -235,6 +235,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
                 Thread.sleep(1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while waiting for the catalog of the connector", e);
             }
         };
     }
@@ -245,7 +246,8 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
     }
 
     /** The manifest is accepted: it goes into the registry with everything pending, and the row that was stored for the push stays. */
-    private Outcome<ServerAdmin.Item> stored(String requestId, ForeignRegistration.Result result, GatewayUser administrator, boolean adopted) {
+    private Outcome<ServerAdmin.Item> stored(String requestId, ForeignRegistration.Result result, GatewayUser administrator, ServerConfig original) {
+        boolean adopted = original != null;
         ServerConfig config = result.config();
         String serverId = config.serverId();
         RegistryService.Stored[] written = {null};
@@ -258,9 +260,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
                 return null;
             });
         } catch (RuntimeException e) {
-            if (!adopted) {
-                undo(config);
-            }
+            undo(config, original);
             throw e;
         }
         if (written[0] == null) {
@@ -272,17 +272,23 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
         } else {
             audit.emit(base(requestId, administrator, serverId).reason("foreign_server_created").allowPlainHttp(config.foreign().allowPlainHttp())
                     .outcome("ok"));
+            if (config.foreign().noneAgentsAllowed()) {
+                audit.emit(base(requestId, administrator, serverId).reason("foreign_none_agents_allowed_enabled").outcome("ok"));
+            }
         }
         registry.recordPulled(requestId, serverId, written[0]);
         applyHere();
         return Outcome.created(item(store.config(serverId).orElse(config)));
     }
 
-    private void undo(ServerConfig config) {
+    /** Removes the row of a server that was not stored completely; an adopted server is restored as it was instead. */
+    private void undo(ServerConfig config, ServerConfig original) {
         try {
             connector.delete(config);
             store.locked(config.serverId(), tx -> {
-                if (tx.config().isPresent()) {
+                if (original != null) {
+                    tx.restore(original);
+                } else if (tx.config().isPresent()) {
                     tx.deleteAll();
                     tx.raiseRevision();
                 }
@@ -381,17 +387,36 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
             return Outcome.ok(after);
         });
         if (!written.succeeded()) {
+            if (settingsChanged) {
+                reconcileAfterLostWrite(after, written.status());
+            }
             return new Outcome<>(written.status(), null, written.reason(), written.message());
         }
         audit.emit(base(requestId, administrator, serverId).reason("foreign_server_updated").changedFields(changed).outcome("ok"));
-        if (ForeignRules.noneAgentsAllowedTurnedOn(before.foreign().noneAgentsAllowed(), after.foreign().noneAgentsAllowed())
-                && "none".equals(after.foreign().authMode())) {
+        if (ForeignRules.noneAgentsAllowedTurnedOn(before.foreign().noneAgentsAllowed(), after.foreign().noneAgentsAllowed())) {
             audit.emit(base(requestId, administrator, serverId).reason("foreign_none_agents_allowed_enabled").outcome("ok"));
         }
         applyHere();
         checks.check(requestId, serverId);
         return store.config(serverId).<Outcome<ServerAdmin.Item>>map(config -> Outcome.ok(item(config)))
                 .orElseGet(() -> Outcome.of(Outcome.Status.NOT_FOUND));
+    }
+
+    /**
+     * The connector took the configuration of a change that then lost the write (another change or a delete came first). It keeps the lost one
+     * until it is replaced, so the stored row is pushed again with a newer revision, or the configuration is removed when the row is gone.
+     */
+    private void reconcileAfterLostWrite(ServerConfig pushed, Outcome.Status status) {
+        try {
+            if (status == Outcome.Status.NOT_FOUND) {
+                connector.delete(pushed);
+            } else {
+                pushNewRevision(pushed.serverId());
+            }
+        } catch (RuntimeException e) {
+            log.warn("{}: the configuration of a change that was not stored could not be replaced at the connector: {}", pushed.serverId(),
+                    e.getClass().getName());
+        }
     }
 
     /**
@@ -449,9 +474,10 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
      */
     private Outcome<ServerAdmin.Item> adopt(String requestId, String system, ObjectNode settings, GatewayUser administrator) {
         String serverId = "mcp-" + system;
-        ForeignRegistration.Result result = registration(requestId).adopt(system, settings, store.config(serverId).orElse(null));
+        ServerConfig original = store.config(serverId).orElse(null);
+        ForeignRegistration.Result result = registration(requestId).adopt(system, settings, original);
         if (result.status() == 201) {
-            return stored(requestId, result, administrator, true);
+            return stored(requestId, result, administrator, original);
         }
         return answer(requestId, serverId, result, administrator);
     }
