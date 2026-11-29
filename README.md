@@ -69,6 +69,32 @@ the manifest the connector builds; everything in it waits for approval as for an
 the Compose network). A foreign server is never added at the address of the gateway or of the connector, and the value of a discovery header stays in the
 file `MCP_BOUND_SECRETS_DIR/<credentialRef>.json`, bound to the address, never in the database or the API.
 
+Settings of the leg to the connector (the gateway reads nothing else about it):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MCP_CONNECTOR_URL` | empty | Address of the connector without a trailing slash. Empty: adding a foreign server is refused with `422 connector_not_configured`, servers that exist keep working. |
+| `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` | `false` | `http` to the connector. Only for Compose inside the Docker network of the gateway: a user credential travels this leg. |
+| `MCP_CONNECTOR_CATALOG_WAIT` | `30s` | How long an add waits while the connector answers `503 catalog_pending` for the manifest it is still building. |
+
+The gateway pushes the configuration of a foreign server to `POST /s/<serverId>/.well-known/mcp-connector-config` (and removes it with `DELETE`), with
+an internal token of the use `connector-config` whose `prv` is the revision of the body. The push happens before the connection is approved and whether
+or not the server is enabled, and again at every look of the loop, because the connector forgets a configuration after 15 minutes without a push. A
+foreign certificate the connector saw comes back in the answer and goes through the same approval as for any server; the answer also carries a digest of
+the CA bundle the connector trusts, which must equal the gateway's, or the server is shown as `connector_policy_mismatch`.
+
+When the connector answers a call with `409 config_missing` (it restarted and lost the configuration), or with `503 connection_not_approved` while the
+gateway holds the connection as approved, the gateway pushes the configuration and then the policy data, drops its sessions to that server and repeats
+the request once in a new session with a new token, `tools/call` included (nothing was executed). Requests that meet the 409 together share one push. A
+second refusal, or a failed push, ends the request as `upstream_unavailable`. A server of kind `server` gets no such retry.
+
+Risk of the tools of a foreign server: the administrator gives `risk` and `action` when approving a tool, `READ_ONLY`, `UPDATE` or `DESTRUCTIVE`, each
+with a fresh MFA. The pending entry shows `riskHint`, computed from the annotations and the name of the tool; it is never applied by itself. The risk
+floor of a tool is kept per server and name and holds the hint of every version seen, so a server cannot lower the classification by changing a
+description: approving below the floor needs `acceptRiskLowering`. Taking over an adapter server demotes an approved read whose hint is higher to
+pending. An agent gets no tool, resource or prompt of a foreign server in the authentication mode `none` unless the administrator set
+`noneAgentsAllowed`; the broker is not asked in that mode, so the gateway decides.
+
 ## Tracing
 
 Off by default; no collector is needed. Set `MCP_OTLP_ENDPOINT` to the OTLP/HTTP traces URL of your collector, with the path, for example

@@ -11,14 +11,19 @@ integration builds tag the image `m6-<short sha>`.
   need a fresh MFA (a change that only switches the server off does not). The connection of a foreign server is the leg from the connector to the
   foreign server, and the gateway never decides it from the leg to the connector. Without `MCP_CONNECTOR_URL` the add is refused with
   `422 connector_not_configured`; servers that exist keep working. Audited as `admin_change` with `foreign_server_created`,
-  `foreign_server_updated` (with `changedFields`, names only), `foreign_none_agents_allowed_enabled` and `config_rejected`. Not yet served for a
-  foreign server: the refusal of agents in the mode `none` and the rule that a call and policy data go to the connector again after
-  `409 config_missing`.
+  `foreign_server_updated` (with `changedFields`, names only), `foreign_none_agents_allowed_enabled` and `config_rejected`. A call to a
+  foreign server whose connector answers `409 config_missing` (or `503 connection_not_approved` while the connection is approved) pushes the
+  configuration and the policy data again and is repeated once in a new session; one push at a time per server. Agents are refused at a foreign
+  server in the mode `none` unless `noneAgentsAllowed` is set (`principal_not_eligible`, the same bytes as any other refusal). Not yet served for a
+  foreign server: `prompts/get` through the connector.
 - `adoptServer: true` in `POST /admin/v1/foreign-servers` takes over an existing server with `adapter: true` in place (fresh MFA, as for every add;
   otherwise `422 adopt_not_applicable`): the row becomes `kind: foreign` at the address under the connector, with a new registration and no approved
   connection (approve the one the connector saw), its entries stay, and the next manifest decides which of them keep their approval (an equal
-  definition hash does). Audited as `foreign_server_adopted`. The floor that an older classification gets from the write hint of a tool comes with the
-  next slice: check the classification of the entries after an adoption.
+  definition hash does). Audited as `foreign_server_adopted`. An approved `READ_ONLY` whose write hint is higher goes back to pending with the hint as
+  floor.
+- The tools of a foreign server can be approved as `UPDATE` or `DESTRUCTIVE` (fresh MFA for every classification, a read included). The pending entry
+  shows `riskHint`, the audit event of the approval carries it, and the floor of a name holds the hint of every version of the tool. A server of kind
+  `server` behind an adapter stays read only.
 - New settings: `MCP_CONNECTOR_URL` (the address of the connector without a trailing slash, `https` with the same trust as `MCP_SERVER_TRUSTED_CAS`),
   `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` (`http` to the connector, for Compose inside the Docker network of the gateway; a user credential travels this leg, so
   never set it with Helm) and `MCP_CONNECTOR_CATALOG_WAIT` (30 s). The gateway does not start when `MCP_CONNECTOR_URL` plus `/s/` and the longest server id
