@@ -384,7 +384,7 @@ public final class ServerChecks implements DisposableBean {
         }
         tools.jackson.databind.JsonNode seen = pushed.ack().path("foreign");
         ServerConfig.Connection approved = config.connection();
-        boolean plain = !config.foreign().foreignUrl().startsWith("https://");
+        boolean plain = !config.foreign().foreignUrl().regionMatches(true, 0, "https://", 0, 8);
         switch (seen.path("status").asString("unreachable")) {
             case "ok" -> { }
             case "address_refused" -> {

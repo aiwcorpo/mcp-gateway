@@ -73,7 +73,7 @@ Settings of the leg to the connector (the gateway reads nothing else about it):
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `MCP_CONNECTOR_URL` | empty | Address of the connector without a trailing slash. Empty: adding a foreign server is refused with `422 connector_not_configured`, servers that exist keep working. |
+| `MCP_CONNECTOR_URL` | empty | Address of the connector without a trailing slash. Empty: adding a foreign server is refused with `422 connector_not_configured`, servers that exist keep working. The gateway does not start when foreign servers exist and this is empty. |
 | `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` | `false` | `http` to the connector. Only for Compose inside the Docker network of the gateway: a user credential travels this leg. |
 | `MCP_CONNECTOR_CATALOG_WAIT` | `30s` | How long an add waits while the connector answers `503 catalog_pending` for the manifest it is still building. |
 

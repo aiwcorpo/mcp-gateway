@@ -538,7 +538,7 @@ public final class ServerAdmin {
             }
             ServerConfig before = current.get();
             // For a foreign server the connection is the leg from the connector to the foreign server, so its address and flag decide.
-            boolean https = before.isForeign() ? before.foreign().foreignUrl().startsWith("https://") : "https".equals(before.internalUrl().getScheme());
+            boolean https = before.isForeign() ? before.foreign().foreignUrl().regionMatches(true, 0, "https://", 0, 8) : "https".equals(before.internalUrl().getScheme());
             boolean allowPlain = before.isForeign() ? before.foreign().allowPlainHttp() : before.allowPlainHttp();
             ConnectionRules.Approval verdict = ConnectionRules.approve(before.pendingConnection(), tlsMode, fingerprint, https, allowPlain);
             if (verdict instanceof ConnectionRules.Approval.Refused refused) {

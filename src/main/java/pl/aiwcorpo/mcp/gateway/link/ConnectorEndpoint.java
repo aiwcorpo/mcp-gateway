@@ -62,7 +62,7 @@ public record ConnectorEndpoint(URI base, boolean allowPlainHttp, Duration catal
 
     /** The trust of the leg to the connector, as the approved connection of a server that the clients of the gateway read it from. */
     public ServerConfig.Connection trust() {
-        return new ServerConfig.Connection("https".equals(base.getScheme()) ? ServerTls.CA : ServerTls.PLAIN, null, null, null, java.util.List.of(), null,
+        return new ServerConfig.Connection("https".equalsIgnoreCase(base.getScheme()) ? ServerTls.CA : ServerTls.PLAIN, null, null, null, java.util.List.of(), null,
                 null, null);
     }
 }

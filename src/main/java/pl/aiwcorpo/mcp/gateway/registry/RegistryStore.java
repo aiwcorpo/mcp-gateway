@@ -373,10 +373,18 @@ public class RegistryStore {
         this.connector = endpoint;
     }
 
-    /** Writes the computed addresses of the foreign servers into the column that shows them, after the operator changed the connector. */
+    /**
+     * Writes the computed addresses of the foreign servers into the column that shows them, after the operator changed the connector. The gateway
+     * does not start when foreign servers exist and no connector is set: their rows would otherwise keep the old connector address.
+     */
     public int reconcileForeignAddresses() {
         ConnectorEndpoint endpoint = connector;
         if (!endpoint.configured()) {
+            long foreignRows = configs().stream().filter(ServerConfig::isForeign).count();
+            if (foreignRows > 0) {
+                throw new IllegalStateException(foreignRows + " foreign servers are registered and gateway.connector.url (MCP_CONNECTOR_URL) is not set: "
+                        + "they are reachable only through the connector");
+            }
             return 0;
         }
         int changed = 0;

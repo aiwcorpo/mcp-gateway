@@ -28,11 +28,12 @@ integration builds tag the image `m6-<short sha>`.
   `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` (`http` to the connector, for Compose inside the Docker network of the gateway; a user credential travels this leg, so
   never set it with Helm) and `MCP_CONNECTOR_CATALOG_WAIT` (30 s). The gateway does not start when `MCP_CONNECTOR_URL` plus `/s/` and the longest server id
   plus `/mcp` is longer than 255 characters. The address of a foreign server is computed from `MCP_CONNECTOR_URL` each time it is read, so a changed
-  URL needs no change of the data.
+  URL needs no change of the data. The gateway does not start when foreign servers exist and `MCP_CONNECTOR_URL` is empty, and when
+  `MCP_SERVER_REFUSED_ADDRESSES` has more than 200 entries.
 - Flyway migration `V20__foreign_servers.sql` adds the columns `kind`, `foreign_config`, `config_id`, `config_revision`, `last_push_at` and
   `foreign_observation` to `servers`. It only adds; every existing row stays `kind = 'server'`. It follows `V19__server_connection_options.sql`. An
   older instance that runs next to a new one does not know a foreign server and would pull its manifest from the connector address as a native
-  server: add the first foreign server after every instance runs this version.
+  server: add the first foreign server after every instance runs this version (no mixed versions while foreign servers exist).
 - `POST /admin/v1/servers` no longer takes a manifest with `source: adapter`: `422 manifest_invalid` with `manifestReason:
   adapter_requires_foreign_registration`. Servers registered that way before keep working and cannot be taken over by this release. A manifest of a
   server that needs no credential gives a `credential` of the registry without `type`.
