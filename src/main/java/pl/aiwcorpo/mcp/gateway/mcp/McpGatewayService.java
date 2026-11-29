@@ -641,7 +641,7 @@ public class McpGatewayService {
             String code = e.kind() == UpstreamException.Kind.UNAVAILABLE ? "upstream_unavailable" : "internal_error";
             String message = e.kind() == UpstreamException.Kind.UNAVAILABLE
                     ? "The MCP server is unavailable. Try again later." : "The call could not be completed.";
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null, errors.error(code, message));
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", e.reason(), null, errors.error(code, message));
         } catch (RuntimeException e) {
             // Only the class: JDK messages can quote header values, i.e. the credential.
             log.error("tools/call rid={} to {} failed: {}", ctx.requestId(), server.serverId(), e.getClass().getName());

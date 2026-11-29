@@ -50,6 +50,7 @@ public class UpstreamSessions {
     private final Map<String, Object> pushLocks = new ConcurrentHashMap<>();
     private final Map<String, Long> pushGenerations = new ConcurrentHashMap<>();
     private final Map<String, Boolean> pushOutcomes = new ConcurrentHashMap<>();
+    private final Map<String, Instant> pushTimes = new ConcurrentHashMap<>();
     private final InternalTokenIssuer tokens;
     private final JsonMapper json;
     private final Duration idleTimeout;
@@ -203,6 +204,7 @@ public class UpstreamSessions {
     }
 
     static final String CONFIG_MISSING = "config_missing";
+    private static final Duration PUSH_COOLDOWN = Duration.ofSeconds(3);
 
     /** Raised inside one pass of a request when the connector has no configuration for a foreign server; the caller pushes and goes once more. */
     private static final class ConfigMissing extends UpstreamException {
@@ -235,7 +237,14 @@ public class UpstreamSessions {
             if (pushGenerations.getOrDefault(serverId, 0L) != seenGeneration) {
                 return pushOutcomes.getOrDefault(serverId, false);
             }
+            Instant lastPush = pushTimes.get(serverId);
+            if (lastPush != null && Duration.between(lastPush, Instant.now(clock)).compareTo(PUSH_COOLDOWN) < 0) {
+                // The push of a moment ago did not help (the request met the answer after it): failing fast keeps a connector that accepts
+                // the push and still answers config_missing from costing one synchronous push per request.
+                return false;
+            }
             boolean pushed = configPush.test(server);
+            pushTimes.put(serverId, Instant.now(clock));
             policyDataPush.test(server);
             sessions.keySet().removeIf(key -> key.startsWith(serverId + "|"));
             pushOutcomes.put(serverId, pushed);
@@ -255,6 +264,7 @@ public class UpstreamSessions {
         serverVersions.remove(serverId);
         pushGenerations.remove(serverId);
         pushOutcomes.remove(serverId);
+        pushTimes.remove(serverId);
     }
 
     /**

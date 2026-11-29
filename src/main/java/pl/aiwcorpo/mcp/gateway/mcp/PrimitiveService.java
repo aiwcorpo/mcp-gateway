@@ -515,7 +515,8 @@ public final class PrimitiveService {
                     () -> stillReadable(server, resource));
         } catch (UpstreamException e) {
             log.warn("resources/read rid={} to {} failed: {} {}", ctx.requestId(), server.serverId(), e.kind(), e.getMessage());
-            throw failed(ctx, server, resource, variables, "allow", "upstream_unavailable", "upstream_unavailable", started);
+            throw failed(ctx, server, resource, variables, "allow", e.reason() != null ? e.reason() : "upstream_unavailable", "upstream_unavailable",
+                    started);
         } catch (RuntimeException e) {
             // Only the class: JDK messages can quote header values, i.e. the credential.
             log.error("resources/read rid={} to {} failed: {}", ctx.requestId(), server.serverId(), e.getClass().getName());
