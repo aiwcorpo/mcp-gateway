@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.slf4j.Logger;
@@ -65,11 +66,16 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
     private final String componentId;
     private final JsonMapper json;
     private final Clock clock;
+    private final Consumer<String> dropSessions;
 
+    /**
+     * @param dropSessions told the serverId of a server whose address changed under an adoption: the sessions towards the old address are dropped
+     */
     public ForeignServerAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ServerAdmin servers, ForeignConnector connector,
                               ConnectorEndpoint endpoint, AddressPolicy addresses, Supplier<List<String>> ownAddresses, String trustDigest,
                               Broker broker, BoundSecrets secrets, ManifestValidator validator, PolicyService policies, AuditLog audit,
-                              String componentId, JsonMapper json, Clock clock) {
+                              String componentId, JsonMapper json, Clock clock, Consumer<String> dropSessions) {
+        this.dropSessions = dropSessions;
         this.store = store;
         this.registry = registry;
         this.checks = checks;
@@ -143,7 +149,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
         }
         ForeignRegistration.Result result = registration(requestId).add(system, settings.get());
         if (result.status() == 201) {
-            return stored(requestId, result, administrator);
+            return stored(requestId, result, administrator, false);
         }
         return answer(requestId, serverId, result, administrator);
     }
@@ -186,6 +192,27 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
                     return null;
                 });
             }
+
+            @Override
+            public boolean adopt(ServerConfig adopted) {
+                Boolean taken = store.locked(adopted.serverId(), tx -> {
+                    Optional<ServerConfig> current = tx.config();
+                    if (current.isEmpty() || !current.get().adapter() || current.get().isForeign()) {
+                        return Boolean.FALSE;
+                    }
+                    tx.adopt(adopted);
+                    return Boolean.TRUE;
+                });
+                return taken;
+            }
+
+            @Override
+            public void restore(ServerConfig original) {
+                store.locked(original.serverId(), tx -> {
+                    tx.restore(original);
+                    return null;
+                });
+            }
         };
         ForeignRegistration.BrokerTypes types = system -> broker.supportedTypes(system, requestId);
         ForeignRegistration.ManifestCheck manifests = (manifest, row) -> {
@@ -218,7 +245,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
     }
 
     /** The manifest is accepted: it goes into the registry with everything pending, and the row that was stored for the push stays. */
-    private Outcome<ServerAdmin.Item> stored(String requestId, ForeignRegistration.Result result, GatewayUser administrator) {
+    private Outcome<ServerAdmin.Item> stored(String requestId, ForeignRegistration.Result result, GatewayUser administrator, boolean adopted) {
         ServerConfig config = result.config();
         String serverId = config.serverId();
         RegistryService.Stored[] written = {null};
@@ -231,13 +258,21 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
                 return null;
             });
         } catch (RuntimeException e) {
-            undo(config);
+            if (!adopted) {
+                undo(config);
+            }
             throw e;
         }
         if (written[0] == null) {
             return Outcome.of(Outcome.Status.NOT_FOUND);
         }
-        audit.emit(base(requestId, administrator, serverId).reason("foreign_server_created").allowPlainHttp(config.foreign().allowPlainHttp()).outcome("ok"));
+        if (adopted) {
+            audit.emit(base(requestId, administrator, serverId).reason("foreign_server_adopted").outcome("ok"));
+            dropSessions.accept(serverId);
+        } else {
+            audit.emit(base(requestId, administrator, serverId).reason("foreign_server_created").allowPlainHttp(config.foreign().allowPlainHttp())
+                    .outcome("ok"));
+        }
         registry.recordPulled(requestId, serverId, written[0]);
         applyHere();
         return Outcome.created(item(store.config(serverId).orElse(config)));
@@ -407,15 +442,18 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
         return holder.get("templates");
     }
 
-    /** The adoption of an adapter server in place; see {@link #adopt}. */
+    /**
+     * Takes over an adapter server that was registered by its address: the row changes in place and its entries stay, the next manifest is the one the
+     * connector builds. Entries whose definition hash is unchanged keep their approval by the rules of the registry for a pulled manifest; the
+     * sessions to the old address are dropped.
+     */
     private Outcome<ServerAdmin.Item> adopt(String requestId, String system, ObjectNode settings, GatewayUser administrator) {
         String serverId = "mcp-" + system;
-        Optional<ServerConfig> existing = store.config(serverId);
-        if (existing.isEmpty() || !existing.get().adapter() || existing.get().isForeign()) {
-            audit.emit(base(requestId, administrator, serverId).reason("adopt_not_applicable").outcome("denied"));
-            return Outcome.rejected("adopt_not_applicable", null);
+        ForeignRegistration.Result result = registration(requestId).adopt(system, settings, store.config(serverId).orElse(null));
+        if (result.status() == 201) {
+            return stored(requestId, result, administrator, true);
         }
-        return Outcome.rejected("adopt_not_applicable", "adoption is not available yet");
+        return answer(requestId, serverId, result, administrator);
     }
 
     @Override

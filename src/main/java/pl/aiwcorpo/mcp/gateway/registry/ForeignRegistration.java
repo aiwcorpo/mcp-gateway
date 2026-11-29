@@ -80,6 +80,12 @@ public final class ForeignRegistration {
         void saveObservation(ServerConfig row);
 
         void remove(String serverId);
+
+        /** An adapter server becomes a foreign one in place; false when it is no longer an adapter server of kind server. */
+        boolean adopt(ServerConfig adopted);
+
+        /** The row as it was before an adoption that did not end. */
+        void restore(ServerConfig original);
     }
 
     /** The credential types the broker supports for a system, or null when it does not know the system. */
@@ -144,6 +150,22 @@ public final class ForeignRegistration {
      * @param settings the checked settings of the request (see {@link ForeignBodies})
      */
     public Result add(String system, ObjectNode settings) {
+        return register(system, settings, null);
+    }
+
+    /**
+     * Takes over the server {@code mcp-<system>} that was registered by its address with {@code source: adapter}: the same checks, then the row
+     * changes in place (a new registration, the address under the connector, nothing approved on the leg to the foreign server) and its entries
+     * stay. A refusal after that restores the row as it was. {@code original} is the row as it is now, null when there is none.
+     */
+    public Result adopt(String system, ObjectNode settings, ServerConfig original) {
+        if (original == null || !original.adapter() || original.isForeign()) {
+            return refused("adopt_not_applicable");
+        }
+        return register(system, settings, original);
+    }
+
+    private Result register(String system, ObjectNode settings, ServerConfig original) {
         if (!endpoint.configured()) {
             return refused("connector_not_configured");
         }
@@ -161,7 +183,7 @@ public final class ForeignRegistration {
         if (ReservedSystemIds.isReserved(system)) {
             return refused("system_reserved");
         }
-        if (rows.exists(serverId)) {
+        if (original == null && rows.exists(serverId)) {
             return new Result(409, "server_exists", null, null, null, null, List.of(), false, null, null);
         }
         JsonNode auth = settings.path("auth");
@@ -190,30 +212,32 @@ public final class ForeignRegistration {
         Instant now = clock.instant();
         ForeignServer foreign = new ForeignServer(settings, UUID.randomUUID().toString(),
                 ForeignServer.nextRevision(0, now.toEpochMilli()), null, null);
-        ServerConfig row = new ServerConfig(serverId, system, endpoint.internalUrl(serverId), ForeignRules.deriveCredential(mode), true, true,
-                endpoint.allowPlainHttp(), ServerConfig.PENDING_APPROVAL, now, null, null, null, ForeignConnector.OPTIONS, foreign);
-        if (!rows.insert(row)) {
-            return new Result(409, "server_exists", null, null, null, null, List.of(), false, null, null);
+        ServerConfig row = new ServerConfig(serverId, system, endpoint.internalUrl(serverId), ForeignRules.deriveCredential(mode),
+                original == null || original.enabled(), true, endpoint.allowPlainHttp(), ServerConfig.PENDING_APPROVAL, now, null, null, null,
+                ForeignConnector.OPTIONS, foreign);
+        if (original == null ? !rows.insert(row) : !rows.adopt(row)) {
+            return original == null ? new Result(409, "server_exists", null, null, null, null, List.of(), false, null, null)
+                    : refused("adopt_not_applicable");
         }
         List<String> calls = new ArrayList<>(List.of("POST config"));
         Pushed pushed = gate.push(row);
         if (pushed.kind() == Pushed.Kind.REJECTED) {
-            return undone(row, calls, "config_rejected", null, pushed.reason());
+            return undone(row, original, calls, "config_rejected", null, pushed.reason());
         }
         if (pushed.kind() == Pushed.Kind.UNREACHABLE) {
-            return undone(row, calls, "connector_unreachable", null, null);
+            return undone(row, original, calls, "connector_unreachable", null, null);
         }
         JsonNode seen = pushed.ack().path("foreign");
         String observed = seen.path("status").asString("unreachable");
         if (!"ok".equals(observed)) {
-            return undone(row, calls, switch (observed) {
+            return undone(row, original, calls, switch (observed) {
                 case "tls_handshake_failed" -> "foreign_tls_handshake_failed";
                 case "address_refused" -> "foreign_address_refused";
                 default -> "foreign_unreachable";
             }, null, null);
         }
         if (!trustDigest.equals(pushed.ack().path("trustDigest").asString(null))) {
-            return undone(row, calls, "connector_policy_mismatch", null, null);
+            return undone(row, original, calls, "connector_policy_mismatch", null, null);
         }
         ServerConfig.PendingConnection pending = pending(seen.path("certificate"), plain, now);
         ServerConfig observedRow = row.withState(ServerConfig.PENDING_APPROVAL, now, null, null, pending);
@@ -231,29 +255,33 @@ public final class ForeignRegistration {
             }
         }
         if (pulled.kind() == Pulled.Kind.PENDING) {
-            return undone(row, calls, "foreign_catalog_pending", null, null);
+            return undone(row, original, calls, "foreign_catalog_pending", null, null);
         }
         if (pulled.kind() == Pulled.Kind.FAILED) {
-            return undone(row, calls, "manifest_unreachable", null, null);
+            return undone(row, original, calls, "manifest_unreachable", null, null);
         }
         JsonNode manifest = pulled.manifest();
         if (!"adapter".equals(manifest.path("source").asString(null)) || !system.equals(manifest.path("system").asString(null))) {
-            return undone(row, calls, "manifest_invalid", ManifestValidator.FOREIGN_MANIFEST_MISMATCH, null);
+            return undone(row, original, calls, "manifest_invalid", ManifestValidator.FOREIGN_MANIFEST_MISMATCH, null);
         }
         Optional<Refusal> rejected = manifestCheck.check(manifest, observedRow);
         if (rejected.isPresent()) {
-            Result result = undone(row, calls, "manifest_invalid", rejected.get().manifestReason(), null);
+            Result result = undone(row, original, calls, "manifest_invalid", rejected.get().manifestReason(), null);
             return new Result(result.status(), result.error(), result.reason(), result.manifestReason(), null, rejected.get().message(),
                     result.connectorCalls(), false, null, null);
         }
         return new Result(201, null, null, null, null, null, List.copyOf(calls), true, observedRow, manifest);
     }
 
-    private Result undone(ServerConfig row, List<String> calls, String reason, String manifestReason, String connectorReason) {
+    private Result undone(ServerConfig row, ServerConfig original, List<String> calls, String reason, String manifestReason, String connectorReason) {
         List<String> all = new ArrayList<>(calls);
         all.add("DELETE config");
         gate.delete(row);
-        rows.remove(row.serverId());
+        if (original == null) {
+            rows.remove(row.serverId());
+        } else {
+            rows.restore(original);
+        }
         return new Result(422, "server_rejected", reason, manifestReason, connectorReason, null, List.copyOf(all), false, null, null);
     }
 

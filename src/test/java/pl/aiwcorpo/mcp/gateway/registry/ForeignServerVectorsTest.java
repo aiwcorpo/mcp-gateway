@@ -58,7 +58,7 @@ class ForeignServerVectorsTest {
                     case "op" -> assertThat(operation(input)).as(why).isEqualTo(expected);
                     case "approve" -> assertThat(approve(input)).as(why).isEqualTo(expected);
                     case "startup" -> startup(input, why);
-                    case "adopt" -> org.junit.jupiter.api.Assumptions.abort("adoptServer is not implemented in this slice");
+                    case "adopt" -> adopt(input, expected, why);
                     default -> throw new AssertionError("unknown kind in " + vector.name());
                 }
             }));
@@ -116,6 +116,16 @@ class ForeignServerVectorsTest {
             @Override
             public void remove(String serverId) {
                 removed.add(serverId);
+            }
+
+            @Override
+            public boolean adopt(ServerConfig adopted) {
+                throw new AssertionError("an add does not adopt");
+            }
+
+            @Override
+            public void restore(ServerConfig original) {
+                throw new AssertionError("an add does not restore");
             }
         };
         ForeignRegistration.BrokerTypes broker = id -> {
@@ -318,7 +328,7 @@ class ForeignServerVectorsTest {
 
     private static ForeignServerAdmin admin() {
         return new ForeignServerAdmin(null, null, null, null, null, ConnectorEndpoint.NONE, null, List::of, "", null, null, null, null, null, "mcp-gateway",
-                JSON, CLOCK);
+                JSON, CLOCK, id -> { });
     }
 
     private static ServerConfig config(boolean foreign) {
@@ -368,6 +378,92 @@ class ForeignServerVectorsTest {
         shown.putObject("connectorConfig").putObject("tls").set("approved", tls);
         shown.put("push", true);
         return shown;
+    }
+
+    /**
+     * Adoption as the gateway decides it: only an adapter server of kind server is taken over, in place, with a new registration, the address under the
+     * connector, nothing approved on the leg to the foreign server and the connection proposed from what the connector saw. What becomes of the
+     * entries (the approval kept for an equal hash, the floor of a classification that adapter 2.x allowed) is the rule of the registry for the
+     * manifest of the connector and is not asserted here; the vectors that only differ in their entries run as the same row-level check. A fresh MFA is
+     * the controller's, before the body is read.
+     */
+    private void adopt(JsonNode input, JsonNode expected, String why) {
+        if (expected.path("status").asInt() == 401) {
+            org.junit.jupiter.api.Assumptions.abort("the fresh MFA is checked by the controller before the add reads its body");
+        }
+        JsonNode existing = input.path("existing");
+        ServerConfig original = existing.isNull() ? null : existing.path("kind").asString().equals("foreign") ? config(true)
+                : new ServerConfig("mcp-wiki", "wiki", URI.create("https://wiki.corp.local/mcp"), new ServerConfig.Credential(true, List.of("user-secret"),
+                        "user-secret"), true, existing.path("adapter").asBoolean(), false, ServerConfig.CONNECTED, null, null,
+                        new ServerConfig.Connection("ca", null, null, null, List.of(), null, "admin", CLOCK.instant()), null);
+        List<ServerConfig> adopted = new ArrayList<>();
+        ForeignRegistration.Rows rows = new ForeignRegistration.Rows() {
+            @Override
+            public boolean exists(String serverId) {
+                return true;
+            }
+
+            @Override
+            public boolean insert(ServerConfig row) {
+                throw new AssertionError("an adoption changes the row in place");
+            }
+
+            @Override
+            public void saveObservation(ServerConfig row) {
+            }
+
+            @Override
+            public void remove(String serverId) {
+                throw new AssertionError("an adoption removes nothing");
+            }
+
+            @Override
+            public boolean adopt(ServerConfig row) {
+                return adopted.add(row);
+            }
+
+            @Override
+            public void restore(ServerConfig row) {
+            }
+        };
+        ForeignRegistration registration = new ForeignRegistration(new ConnectorEndpoint(URI.create("https://connector.platform.local:8443"), false,
+                Duration.ofSeconds(30)), new AddressPolicy(false, host -> List.of(literal("10.30.0.9"))), List::of, "sha256:" + "1".repeat(64), rows,
+                id -> Set.of("user-secret"), BoundSecrets.unconfigured(JSON), new ForeignRegistration.Gate() {
+                    @Override
+                    public ForeignRegistration.Pushed push(ServerConfig row) {
+                        return ForeignRegistration.Pushed.accepted(JSON.readTree("{\"trustDigest\":\"sha256:" + "1".repeat(64)
+                                + "\",\"foreign\":{\"status\":\"ok\",\"certificate\":null}}"));
+                    }
+
+                    @Override
+                    public ForeignRegistration.Pulled pull(String serverId) {
+                        return ForeignRegistration.Pulled.ready(JSON.readTree("{\"source\":\"adapter\",\"system\":\"wiki\"}"));
+                    }
+
+                    @Override
+                    public void delete(ServerConfig row) {
+                    }
+                }, (manifest, row) -> Optional.empty(), () -> { }, CLOCK);
+        ObjectNode settings = ForeignBodies.addSettings(JSON.readTree("{\"system\":\"wiki\",\"foreignUrl\":\"https://wiki.corp.local/mcp\","
+                + "\"auth\":{\"mode\":\"user-secret\",\"header\":{\"name\":\"Authorization\",\"template\":\"Bearer {credential}\"}},"
+                + "\"adoptServer\":true}"), JSON).orElseThrow();
+
+        ForeignRegistration.Result result = registration.adopt("wiki", settings, original);
+
+        assertThat(result.status()).as(why).isEqualTo(expected.path("status").asInt());
+        if (expected.path("status").asInt() == 422) {
+            assertThat(result.reason()).as(why).isEqualTo(expected.path("reason").asString());
+            assertThat(adopted).as("nothing was changed").isEmpty();
+            return;
+        }
+        ServerConfig row = adopted.getFirst();
+        assertThat(row.kind()).as(why).isEqualTo(expected.path("kind").asString());
+        assertThat(row.options().wellKnownLocation()).isEqualTo(expected.path("wellKnownLocation").asString());
+        assertThat(row.connection()).isNull();
+        assertThat(result.config().pendingConnection()).as("the connection to approve comes from the connector").isNotNull();
+        assertThat(row.foreign().configId()).as("a new registration").matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+        assertThat(row.internalUrl()).hasToString("https://connector.platform.local:8443/s/mcp-wiki/mcp");
+        assertThat(result.connectorCalls()).containsExactly("POST config", "GET manifest");
     }
 
     /**

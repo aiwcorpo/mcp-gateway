@@ -110,6 +110,17 @@ public class RegistryStore {
                             adopted.lastError(), adopted.serverId()).update();
         }
 
+        /** The row of a server as it was before an adoption that was undone: kind server, its own address, no settings of a foreign server. */
+        public void restore(ServerConfig original) {
+            wrote = true;
+            jdbc.sql("UPDATE servers SET kind = 'server', internal_url = ?, allow_plain_http = ?, credential = ?::jsonb, connection_options = ?::jsonb, "
+                            + "foreign_config = NULL, config_id = NULL, config_revision = 0, connection = ?::jsonb, pending_connection = ?::jsonb, "
+                            + "status = ?, last_error = ?, last_push_at = NULL, foreign_observation = NULL, updated_at = now() WHERE server_id = ?")
+                    .params(original.internalUrl().toString(), original.allowPlainHttp(), json.writeValueAsString(credentialJson(original.credential())),
+                            original.options().toJson(json), connectionText(original.connection()), pendingText(original.pendingConnection()),
+                            original.status(), original.lastError(), original.serverId()).update();
+        }
+
         /** What a check or an approval found: the status, the connection and the connection that waits. Moves the change counter. */
         public void saveState(ServerConfig config) {
             wrote = true;

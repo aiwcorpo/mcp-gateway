@@ -852,7 +852,8 @@ public class GatewayConfiguration {
     ForeignServerAdmin foreignServerAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ServerAdmin servers,
                                           ForeignConnector foreignConnector, ConnectorEndpoint endpoint, AddressPolicy addresses, ServerTls serverTls,
                                           BrokerClient broker, IntermediaryTokens intermediaryTokens, ManifestValidator validator,
-                                          PolicyService policies, AuditLog audit, GatewayProperties properties, JsonMapper gatewayJson, Clock clock) {
+                                          PolicyService policies, AuditLog audit, GatewayProperties properties, JsonMapper gatewayJson, Clock clock,
+                                          UpstreamSessions upstream) {
         ForeignServerAdmin.Broker systems = (system, requestId) -> {
             try {
                 for (tools.jackson.databind.JsonNode entry : broker.systems(requestId)) {
@@ -872,7 +873,7 @@ public class GatewayConfiguration {
         };
         ForeignServerAdmin admin = new ForeignServerAdmin(store, registry, checks, servers, foreignConnector, endpoint, addresses,
                 ownAddresses(addresses, endpoint, properties), serverTls.trustDigest(), systems, intermediaryTokens.secrets(), validator, policies,
-                audit, properties.componentId(), gatewayJson, clock);
+                audit, properties.componentId(), gatewayJson, clock, upstream::forgetServer);
         servers.useForeign(admin);
         return admin;
     }

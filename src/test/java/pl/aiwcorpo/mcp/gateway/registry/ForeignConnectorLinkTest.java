@@ -273,6 +273,15 @@ class ForeignConnectorLinkTest {
             public void remove(String serverId) {
                 removed.add(serverId);
             }
+
+            @Override
+            public boolean adopt(ServerConfig adopted) {
+                return false;
+            }
+
+            @Override
+            public void restore(ServerConfig original) {
+            }
         };
         return new ForeignRegistration(endpoint, publicNames, List::of, DIGEST, rows, system -> java.util.Set.of("user-secret"), BoundSecrets.unconfigured(JSON),
                 gate, (manifest, row) -> Optional.empty(), () -> { }, CLOCK);
