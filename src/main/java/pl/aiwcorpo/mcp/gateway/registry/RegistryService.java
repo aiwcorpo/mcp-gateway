@@ -278,9 +278,14 @@ public final class RegistryService {
      * and so moves no counter. Used when a server is added and by every later pull.
      */
     Stored writeManifest(RegistryStore.Tx tx, String serverId, boolean adapter, JsonNode manifest, String credentialJson) {
+        return writeManifest(tx, serverId, adapter, tx.config().filter(ServerConfig::isForeign).isPresent(), false, manifest, credentialJson);
+    }
+
+    Stored writeManifest(RegistryStore.Tx tx, String serverId, boolean adapter, boolean foreign, boolean adopting, JsonNode manifest,
+                         String credentialJson) {
         Map<String, RegisteredTool> existing = tx.tools();
         Map<String, Integer> floors = tx.floors();
-        RegistryPlanner.Plan plan = RegistryPlanner.plan(manifest, credentialJson, existing, floors, adapter);
+        RegistryPlanner.Plan plan = RegistryPlanner.plan(manifest, credentialJson, existing, floors, adapter, foreign, adopting);
         Map<PrimitiveKind, Map<String, RegisteredEntry>> existingEntries = tx.entries();
         RegistryPlanner.EntryPlan entryPlan = RegistryPlanner.planEntries(manifest, existingEntries, adapter);
         PolicyPlan policyPlan = null;
@@ -357,6 +362,8 @@ public final class RegistryService {
             return new Approval.NotFound();
         }
         java.time.Instant now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        boolean foreign = server.get().foreign();
+        String[] hint = {null};
         Approval result = store.locked(serverId, tx -> {
             if (tx.config().isEmpty()) {
                 return new Approval.NotFound();
@@ -382,12 +389,17 @@ public final class RegistryService {
             if (fromAdapter && !classification.consistent()) {
                 return new Approval.Rejected("classification_inconsistent", classification.risk() + " does not fit the action " + classification.action());
             }
-            if (fromAdapter && !"READ_ONLY".equals(classification.risk())) {
-                // The adapter has no resource scope, so there is nothing to evaluate a write against: only reads are classified (CC-227).
+            if (fromAdapter && !foreign && !"READ_ONLY".equals(classification.risk())) {
+                // The adapter has no resource scope, so there is nothing to evaluate a write against: only reads are classified (CC-227). A foreign
+                // server is bound by the tool and the group instead, so any risk can be given.
                 return new Approval.Rejected("classification_not_allowed", "a tool of an adapter is classified READ_ONLY only");
             }
             int risk = Risk.valueOf(fromAdapter ? classification.risk() : pending.entry().path("risk").asString()).ordinal();
+            // The floor of a foreign entry already holds the hint of every version seen, so a name keeps it across a change of the hash.
             int floor = Math.max(tx.floors().getOrDefault(tool, 0), current.approvedRisk());
+            if (foreign && fromAdapter) {
+                hint[0] = ForeignRisk.hint(pending.entry()).name();
+            }
             boolean lowers = risk < floor;
             if (lowers && !acceptRiskLowering) {
                 return new Approval.RiskLowered(tool + " lowers risk from " + Risk.values()[floor] + " to " + Risk.values()[risk]);
@@ -424,6 +436,9 @@ public final class RegistryService {
             }
             if (classification != null) {
                 event.action(classification.action());
+            }
+            if (hint[0] != null) {
+                event.riskHint(hint[0]);
             }
             audit.emit(event);
         } else if (result instanceof Approval.RiskLowered) {
@@ -697,6 +712,11 @@ public final class RegistryService {
             return Optional.empty();
         }
         return Optional.of(new PendingView(registered.approved(), registered.pending()));
+    }
+
+    /** The server is of kind foreign: the approval of its tools needs a fresh MFA whatever risk is given. */
+    public boolean foreign(String serverId) {
+        return servers.find(serverId).map(McpServer::foreign).orElse(false);
     }
 
     public Optional<RegisteredServer> registered(String serverId) {

@@ -97,6 +97,17 @@ public final class RegistryPlanner {
      */
     public static Plan plan(JsonNode manifest, String credentialJson, Map<String, RegisteredTool> existing, Map<String, Integer> floors,
                             boolean adapter) {
+        return plan(manifest, credentialJson, existing, floors, adapter, false, false);
+    }
+
+    /**
+     * @param foreign  the server is of kind foreign: the hint of every version of an entry, a pending one included, raises the floor of its name; the
+     *                 hint is never a risk of the entry itself
+     * @param adopting the manifest is the first one after a server of kind server was taken over: an approved entry whose risk is below its hint loses
+     *                 the approval and waits again, with the hint as floor, because only a read could be classified before
+     */
+    public static Plan plan(JsonNode manifest, String credentialJson, Map<String, RegisteredTool> existing, Map<String, Integer> floors,
+                            boolean adapter, boolean foreign, boolean adopting) {
         String version = manifest.path("version").asString();
         String source = adapter ? ADAPTER : MANIFEST;
         Map<String, RegisteredTool> next = new LinkedHashMap<>();
@@ -108,7 +119,14 @@ public final class RegistryPlanner {
             RegisteredTool current = existing.get(name);
             RegisteredTool.Approved approved = current == null ? null : current.approved();
             Integer risk = adapter ? null : Risk.valueOf(entry.path("risk").asString()).ordinal();
+            int hint = foreign ? ForeignRisk.hint(entry).ordinal() : -1;
             if (approved != null && approved.hash().equals(hash)) {
+                if (adopting && current.approvedRisk() < hint) {
+                    next.put(name, new RegisteredTool(name, null, new RegisteredTool.Pending(entry, hash, version, "changed", source, credentialJson, true)));
+                    changes.add(new Change("definition_submitted", name, hash));
+                    risks.put(name, hint);
+                    continue;
+                }
                 next.put(name, new RegisteredTool(name, approved, null));
                 continue;
             }
@@ -124,6 +142,9 @@ public final class RegistryPlanner {
             }
             if (risk != null && !lowered) {
                 risks.put(name, risk);
+            }
+            if (hint >= 0) {
+                risks.merge(name, hint, Math::max);
             }
         }
         existing.forEach((name, current) -> {

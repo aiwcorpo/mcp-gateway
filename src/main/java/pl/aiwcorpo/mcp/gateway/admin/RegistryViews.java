@@ -31,6 +31,12 @@ public final class RegistryViews {
      * that is the identity of administrators and none of its business.
      */
     public static ObjectNode server(JsonMapper json, RegisteredServer server, boolean forAdapter, java.util.Map<String, Integer> floors) {
+        return server(json, server, forAdapter, floors, false);
+    }
+
+    /** @param foreign the server is of kind foreign: its pending entries of source adapter carry {@code riskHint} */
+    public static ObjectNode server(JsonMapper json, RegisteredServer server, boolean forAdapter, java.util.Map<String, Integer> floors,
+                                    boolean foreign) {
         ObjectNode view = json.createObjectNode();
         view.put("serverId", server.serverId());
         view.put("system", server.system());
@@ -58,6 +64,9 @@ public final class RegistryViews {
                 if (lowers(pending, floors.getOrDefault(tool.name(), 0), tool.approvedRisk())) {
                     entry.put("riskLowered", true);
                 }
+                if (foreign && "adapter".equals(pending.source())) {
+                    entry.put("riskHint", riskHint(pending.entry()));
+                }
             } else {
                 entry.put("status", "approved");
                 if (!forAdapter && approved.classifiedBy() != null) {
@@ -79,6 +88,11 @@ public final class RegistryViews {
             }
         }
         return view;
+    }
+
+    /** The hint of a tool of a foreign server, as the connector wrote the annotations of its entry. */
+    public static String riskHint(tools.jackson.databind.JsonNode entry) {
+        return pl.aiwcorpo.mcp.gateway.registry.ForeignRisk.hint(entry).name();
     }
 
     /** A resource, template or prompt as RegistryServer lists it: the pending entry when there is one, else the approved one, and the status of both. */

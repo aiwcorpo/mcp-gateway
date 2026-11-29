@@ -141,6 +141,11 @@ public final class AuditEvent {
         return put("risk", risk);
     }
 
+    /** The hint of the risk of a tool of a foreign server next to the risk the administrator chose (admin_change only). */
+    public AuditEvent riskHint(String hint) {
+        return put("riskHint", hint);
+    }
+
     public AuditEvent decision(String decision, String reason) {
         put("decision", decision);
         return put("reason", reason);

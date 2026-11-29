@@ -405,12 +405,18 @@ public final class ServerChecks implements DisposableBean {
             }
         }
         ForeignRegistration.Pulled pulled = gate.pull(config.serverId());
+        if (configMissing(pulled)) {
+            // The connector restarted between the push and the pull: one more push, one more pull, no chain.
+            if (gate.push(config).kind() != ForeignRegistration.Pushed.Kind.ACCEPTED) {
+                return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+            }
+            pulled = gate.pull(config.serverId());
+        }
         if (pulled.kind() == ForeignRegistration.Pulled.Kind.PENDING) {
             return Observation.failed(ServerConfig.UNREACHABLE, "catalog_pending");
         }
         if (pulled.kind() == ForeignRegistration.Pulled.Kind.FAILED) {
-            boolean missing = pulled.status() == 409 && "config_missing".equals(pulled.error() == null ? null : pulled.error().path("error").asString(null));
-            return Observation.failed(ServerConfig.UNREACHABLE, missing ? "config_missing" : "manifest_unreachable");
+            return Observation.failed(ServerConfig.UNREACHABLE, configMissing(pulled) ? "config_missing" : "manifest_unreachable");
         }
         if (approved == null) {
             return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), ForeignRegistration.pending(seen.path("certificate"), plain, now),
@@ -423,6 +429,11 @@ public final class ServerChecks implements DisposableBean {
             renewed = ForeignRegistration.leaf(certificate);
         }
         return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), null, config.pendingConnection() != null, renewed);
+    }
+
+    private static boolean configMissing(ForeignRegistration.Pulled pulled) {
+        return pulled.kind() == ForeignRegistration.Pulled.Kind.FAILED && pulled.status() == 409
+                && "config_missing".equals(pulled.error() == null ? null : pulled.error().path("error").asString(null));
     }
 
     private static Observation afterPull(ServerLinks.Pull pull, ServerConfig config, ServerConfig.PendingConnection pending,

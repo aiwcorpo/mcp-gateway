@@ -115,7 +115,8 @@ public final class ServerRegistry {
             built.put(config.serverId(), new McpServer(config.serverId(), config.system(), config.internalUrl(),
                     state == null ? "0.0.0" : state.version(), config.enabled() && (state == null || state.manifestAccepted()),
                     credential(config), Map.copyOf(tools), config.adapter(), config.isForeign() ? connectorTrust : config.connection(),
-                    primitives(state), config.options(), config.isForeign(), config.connectionApproved()));
+                    primitives(state), config.options(), config.isForeign(), config.connectionApproved(),
+                    config.isForeign() && "none".equals(config.foreign().authMode()) && !config.foreign().noneAgentsAllowed()));
         });
         this.servers = Map.copyOf(built);
         this.unapproved = Map.copyOf(waitingByServer);
@@ -143,7 +144,7 @@ public final class ServerRegistry {
                 return;
             }
             Risk risk = Risk.valueOf(entry.path("risk").asString());
-            if (config.adapter() && risk != Risk.READ_ONLY) {
+            if (config.adapter() && !config.isForeign() && risk != Risk.READ_ONLY) {
                 // A tool of an adapter is read only (CC-227). An entry stored with a write classification (by an instance that still takes it)
                 // is not served, whatever the registry holds: it waits as unclassified.
                 log.error("{}: tool {} of an adapter is approved as {}; adapters are read only, it is not served", serverId, name, risk);
@@ -156,7 +157,8 @@ public final class ServerRegistry {
                 waiting.put(name, waitingTool(name, unclassified));
                 return;
             }
-            if (risk.ordinal() < state.floors().getOrDefault(name, 0)) {
+            // The floor of a foreign tool holds the hint of every version and is applied when an administrator approves, which can lower it.
+            if (!config.isForeign() && risk.ordinal() < state.floors().getOrDefault(name, 0)) {
                 // The manifest says less than an earlier approval: the tool is left out until it says enough.
                 log.error("{}: tool {} is approved with a risk below the minimum; it is not served", serverId, name);
                 return;

@@ -105,7 +105,7 @@ public final class AgentCeilingAuthorizer implements ToolAuthorizer {
      * (it has no authenticator). Lift the credential half when the gateway sends {@code pty} to the broker. Not an agent: always eligible.
      */
     public static boolean eligible(GatewayUser user, McpServer server, ToolDefinition tool) {
-        return !user.isAgent() || !(tool.requiresConfirmation() || server.credential().required());
+        return !user.isAgent() || !(tool.requiresConfirmation() || server.credential().required() || server.noneAgentsRefused());
     }
 
     /** The refusal the registry gives for this agent whatever it asks for, or null when Cedar decides. */

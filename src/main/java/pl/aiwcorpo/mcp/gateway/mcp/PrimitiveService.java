@@ -491,7 +491,7 @@ public final class PrimitiveService {
                 () -> !state.unreadable,
                 () -> ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())
                         && (!needsCredential || ContractsVersion.supportsNewClaims(brokerContractsVersion)),
-                () -> !ctx.user().isAgent() || !needsCredential,
+                () -> !ctx.user().isAgent() || !(needsCredential || server.noneAgentsRefused()),
                 () -> connected(ctx, server, uri, needsCredential, state));
         if (!verdict.passes()) {
             String reason = denial != null && denial.startsWith("agent_") ? denial : verdict.reason();
@@ -768,6 +768,9 @@ public final class PrimitiveService {
         String denial = decision.allowed() ? null : decision.reason();
         if ("policy_unavailable".equals(denial) || "policy_error".equals(denial)) {
             throw promptFailed(ctx, server, definition, denial, started, argsLength);
+        }
+        if (ctx.user().isAgent() && server.noneAgentsRefused()) {
+            throw promptDenied(ctx, server, definition, name, "principal_not_eligible", started, argsLength);
         }
         PromptGetOrder.Verdict verdict = PromptGetOrder.decide(true, decision.allowed(), "policy_forbid".equals(denial),
                 PrimitiveLists.throughFilter(ctx.filter(), server.system()),

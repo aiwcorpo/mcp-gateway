@@ -254,7 +254,7 @@ public final class ForeignServerAdmin implements ServerAdmin.ForeignHooks {
                 if (tx.config().isEmpty()) {
                     return null;
                 }
-                written[0] = registry.writeManifest(tx, serverId, true, result.manifest(), validator.credentialJson(result.manifest()));
+                written[0] = registry.writeManifest(tx, serverId, true, true, adopted, result.manifest(), validator.credentialJson(result.manifest()));
                 return null;
             });
         } catch (RuntimeException e) {

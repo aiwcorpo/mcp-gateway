@@ -76,7 +76,7 @@ public class RegistryController {
             ObjectNode item;
             Optional<RegisteredServer> registered = registry.registered(server.serverId());
             if (registered.isPresent()) {
-                item = RegistryViews.server(json, registered.get(), false, registry.floors(server.serverId()));
+                item = RegistryViews.server(json, registered.get(), false, registry.floors(server.serverId()), server.foreign());
             } else {
                 item = json.createObjectNode();
                 item.put("serverId", server.serverId());
@@ -221,6 +221,9 @@ public class RegistryController {
         body.put("pendingHash", waiting.hash());
         body.put("pendingVersion", waiting.version());
         body.put("source", waiting.source());
+        if (registry.foreign(serverId) && "adapter".equals(waiting.source())) {
+            body.put("riskHint", RegistryViews.riskHint(waiting.entry()));
+        }
         if (RegistryViews.lowers(waiting, registry.floors(serverId).getOrDefault(tool, 0), approved == null ? 0
                 : Risk.valueOf(approved.entry().path("risk").asString("READ_ONLY")).ordinal())) {
             body.put("riskLowered", true);
@@ -256,7 +259,9 @@ public class RegistryController {
             hash = null;
         }
         // Lowering a risk widens access: the portal asks for a fresh MFA first, and the gateway checks it on the token it gets (CC-167).
-        if (acceptRiskLowering && !mfa.fresh(token)) {
+        // A classification of a tool of a foreign server needs it too, a read included: a write that is called a read is the worst mistake, and
+        // the foreign server can suggest it with an annotation.
+        if ((acceptRiskLowering || classification != null && classification.risk() != null && registry.foreign(serverId)) && !mfa.fresh(token)) {
             mfa.refused(token, requestId, "approveTool");
             return error(HttpStatus.UNAUTHORIZED, requestId, "step_up_required", null, null);
         }
