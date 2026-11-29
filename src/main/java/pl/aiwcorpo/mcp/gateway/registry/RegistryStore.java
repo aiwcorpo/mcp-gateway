@@ -110,15 +110,6 @@ public class RegistryStore {
                             adopted.lastError(), adopted.serverId()).update();
         }
 
-        /**
-         * What the connector answered to a push: when it was made and the {@code foreign} and {@code catalog} parts of the answer. Not a change of
-         * the registry, so the instances need not read it again.
-         */
-        public void savePush(String serverId, java.time.Instant at, JsonNode observation) {
-            jdbc.sql("UPDATE servers SET last_push_at = ?, foreign_observation = ?::jsonb WHERE server_id = ?")
-                    .params(timestamp(at), text(observation), serverId).update();
-        }
-
         /** What a check or an approval found: the status, the connection and the connection that waits. Moves the change counter. */
         public void saveState(ServerConfig config) {
             wrote = true;
@@ -386,6 +377,15 @@ public class RegistryStore {
             }
         }
         return changed;
+    }
+
+    /**
+     * What the connector answered to a push: when it was made and the {@code foreign} and {@code catalog} parts of the answer. Not a change of the
+     * registry, so the instances need not read it again.
+     */
+    public void recordPush(String serverId, java.time.Instant at, JsonNode observation) {
+        jdbc.sql("UPDATE servers SET last_push_at = ?, foreign_observation = ?::jsonb WHERE server_id = ?")
+                .params(timestamp(at), text(observation), serverId).update();
     }
 
     private String storedInternalUrl(String serverId) {

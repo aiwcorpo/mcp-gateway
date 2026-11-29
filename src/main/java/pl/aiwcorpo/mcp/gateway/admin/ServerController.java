@@ -185,22 +185,27 @@ public class ServerController {
     }
 
     private <T> ResponseEntity<String> failure(Outcome<T> outcome, String requestId) {
+        return failure(responses, outcome, requestId);
+    }
+
+    /** The answer for an outcome that did not succeed; the foreign servers answer the same way. */
+    static <T> ResponseEntity<String> failure(AdminResponses responses, Outcome<T> outcome, String requestId) {
         return switch (outcome.status()) {
             case NOT_FOUND -> responses.error(HttpStatus.NOT_FOUND, requestId, "not_found_or_denied", null, null);
             case EXISTS -> responses.error(HttpStatus.CONFLICT, requestId, "server_exists", null, null);
             case PRECONDITION_FAILED -> responses.error(HttpStatus.PRECONDITION_FAILED, requestId, "precondition_failed", null, null);
             case PRECONDITION_REQUIRED -> responses.error(HttpStatus.PRECONDITION_REQUIRED, requestId, "precondition_required", null, null);
             case CONFLICT -> responses.error(HttpStatus.CONFLICT, requestId, outcome.reason(), null, null);
-            case TOO_MANY_REQUESTS -> tooFrequent(requestId, outcome.message());
+            case TOO_MANY_REQUESTS -> tooFrequent(responses, requestId, outcome.message());
             case REJECTED -> "invalid_request".equals(outcome.reason())
                     ? responses.error(HttpStatus.BAD_REQUEST, requestId, "invalid_request", null, null)
                     : responses.error(HttpStatus.UNPROCESSABLE_ENTITY, requestId, "server_rejected", outcome.reason(), outcome.manifestReason(),
-                            outcome.message());
+                            outcome.connectorReason(), outcome.message());
             default -> responses.error(HttpStatus.INTERNAL_SERVER_ERROR, requestId, "internal_error", null, null);
         };
     }
 
-    private ResponseEntity<String> tooFrequent(String requestId, String seconds) {
+    private static ResponseEntity<String> tooFrequent(AdminResponses responses, String requestId, String seconds) {
         ResponseEntity<String> answer = responses.error(HttpStatus.TOO_MANY_REQUESTS, requestId, "refresh_too_frequent", null, null);
         return ResponseEntity.status(answer.getStatusCode()).headers(answer.getHeaders()).header(HttpHeaders.RETRY_AFTER, seconds)
                 .body(answer.getBody());

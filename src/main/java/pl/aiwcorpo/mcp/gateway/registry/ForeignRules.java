@@ -78,6 +78,20 @@ public final class ForeignRules {
                 : new ServerConfig.Credential(true, List.of(mode), mode);
     }
 
+    /**
+     * {@code updateServer} of a foreign server takes {@code enabled} and nothing else: its credential follows the mode of authentication and the
+     * connection options belong to the connector. {@code foreign_server_managed} or empty.
+     */
+    public static Optional<String> updateServerRefusal(boolean foreign, JsonNode body) {
+        boolean onlyEnabled = body.propertyNames().stream().allMatch("enabled"::equals);
+        return foreign && !onlyEnabled ? Optional.of("foreign_server_managed") : Optional.empty();
+    }
+
+    /** Turning {@code noneAgentsAllowed} on needs a fresh MFA whatever else a change holds, and has an audit event of its own; turning it off needs none. */
+    public static boolean noneAgentsAllowedTurnedOn(boolean before, boolean after) {
+        return !before && after;
+    }
+
     /** What the gateway does with the address of the connector at start: it does not start when the longest address under it overflows the column. */
     public record Startup(boolean start, int length) {
     }

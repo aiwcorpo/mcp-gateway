@@ -4,7 +4,7 @@ package pl.aiwcorpo.mcp.gateway.registry;
  * What an administrator operation of the gateway ended with, before it becomes an HTTP answer. {@code reason} and {@code message} are
  * the ones of the contract's rejection bodies ({@code server_rejected}, {@code scope_mapping_rejected}, {@code override_rejected}).
  */
-public record Outcome<T>(Status status, T value, String reason, String message, String manifestReason) {
+public record Outcome<T>(Status status, T value, String reason, String message, String manifestReason, String connectorReason) {
 
     /**
      * {@code CONFLICT}: the request is well formed but the state does not fit it; {@code reason} is the error code of the 409.
@@ -15,7 +15,16 @@ public record Outcome<T>(Status status, T value, String reason, String message, 
     }
 
     public Outcome(Status status, T value, String reason, String message) {
-        this(status, value, reason, message, null);
+        this(status, value, reason, message, null, null);
+    }
+
+    public Outcome(Status status, T value, String reason, String message, String manifestReason) {
+        this(status, value, reason, message, manifestReason, null);
+    }
+
+    /** The connector refused the configuration of a foreign server; {@code connectorReason} is the reason of its {@code 400}. */
+    public static <T> Outcome<T> configRejected(String connectorReason) {
+        return new Outcome<>(Status.REJECTED, null, "config_rejected", null, null, connectorReason);
     }
 
     /** A refusal of a manifest: {@code manifestReason} is the cause the contract names (environment_mismatch, policies_invalid, ...). */
@@ -24,7 +33,7 @@ public record Outcome<T>(Status status, T value, String reason, String message, 
     }
 
     public static <T> Outcome<T> conflict(String error) {
-        return new Outcome<>(Status.CONFLICT, null, error, null, null);
+        return new Outcome<>(Status.CONFLICT, null, error, null, null, null);
     }
 
     public static <T> Outcome<T> ok(T value) {

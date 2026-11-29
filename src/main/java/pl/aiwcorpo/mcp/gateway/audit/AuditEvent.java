@@ -246,6 +246,18 @@ public final class AuditEvent {
         return this;
     }
 
+    /** Whether a foreign server was registered with plain http to the foreign server, where a credential of a user may go in clear text. */
+    public AuditEvent allowPlainHttp(boolean allowed) {
+        fields.put("allowPlainHttp", allowed);
+        return this;
+    }
+
+    /** The reason the connector gave when it refused the configuration of a foreign server. */
+    public AuditEvent connectorReason(String reason) {
+        fields.put("connectorReason", reason);
+        return this;
+    }
+
     /** {@code sha256:<hex>} of the UTF-8 text. */
     public static String sha256(String text) {
         try {

@@ -64,13 +64,17 @@ import pl.aiwcorpo.mcp.gateway.auth.ResourceMetadata;
 import pl.aiwcorpo.mcp.gateway.authz.CedarToolAuthorizer;
 import pl.aiwcorpo.mcp.gateway.admin.FreshMfa;
 import pl.aiwcorpo.mcp.gateway.admin.PolicyController;
+import pl.aiwcorpo.mcp.gateway.admin.ForeignServerController;
 import pl.aiwcorpo.mcp.gateway.admin.ServerController;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyDataStore;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
 import pl.aiwcorpo.mcp.gateway.registry.DevBootstrap;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignConnector;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignServerAdmin;
 import pl.aiwcorpo.mcp.gateway.registry.ServerAdmin;
 import pl.aiwcorpo.mcp.gateway.registry.ServerChecks;
 import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
+import pl.aiwcorpo.mcp.gateway.link.ConnectorEndpoint;
 import pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens;
 import pl.aiwcorpo.mcp.gateway.link.PolicyDataPusher;
 import pl.aiwcorpo.mcp.gateway.link.ServerLinks;
@@ -160,8 +164,9 @@ public class GatewayConfiguration {
 
     @Bean
     @DependsOn("devstackGuard")
-    ServerRegistry serverRegistry(MeterRegistry meters) {
+    ServerRegistry serverRegistry(MeterRegistry meters, ConnectorEndpoint connector) {
         ServerRegistry registry = new ServerRegistry();
+        registry.useConnector(connector);
         registry.bindTo(meters);
         return registry;
     }
@@ -780,9 +785,17 @@ public class GatewayConfiguration {
     }
 
     @Bean
+    ConnectorEndpoint connectorEndpoint(GatewayProperties properties) {
+        GatewayProperties.Connector connector = properties.connector();
+        return ConnectorEndpoint.of(connector.url(), connector.allowPlainHttp(), connector.catalogWait());
+    }
+
+    @Bean
     RegistryStore registryStore(JdbcClient jdbc, JsonMapper gatewayJson, PlatformTransactionManager transactions, ChangeCounter changes,
-                                PolicyDataStore policyData) {
-        return new RegistryStore(jdbc, gatewayJson, transactions, changes, policyData);
+                                PolicyDataStore policyData, ConnectorEndpoint connector) {
+        RegistryStore store = new RegistryStore(jdbc, gatewayJson, transactions, changes, policyData);
+        store.useConnector(connector);
+        return store;
     }
 
     @Bean
@@ -802,15 +815,71 @@ public class GatewayConfiguration {
         RegistryService registry = new RegistryService(servers, store, validator, fetcher, guard, definitionCheck, audit,
                 properties.componentId(), gatewayJson, policies, properties.registry().policyCheckFailures(),
                 properties.registry().policyCheckMaxAge(), Clock.systemUTC());
+        store.reconcileForeignAddresses();
         registry.load();
         return registry;
     }
 
     @Bean
     ServerChecks serverChecks(RegistryStore store, RegistryService registry, ServerLinks links, AuditLog audit, GatewayProperties properties,
-                              Clock clock) {
-        return new ServerChecks(store, registry, links, audit, properties.componentId(), clock, properties.servers().manifestPullInterval(),
-                properties.servers().loopPoll());
+                              Clock clock, ForeignConnector foreignConnector, ServerTls serverTls) {
+        ServerChecks checks = new ServerChecks(store, registry, links, audit, properties.componentId(), clock,
+                properties.servers().manifestPullInterval(), properties.servers().loopPoll());
+        checks.useConnector(foreignConnector, serverTls.trustDigest());
+        return checks;
+    }
+
+    /** The addresses of the gateway and of the connector: a foreign server must not be at either, and the connector is told so. */
+    private static java.util.function.Supplier<java.util.List<String>> ownAddresses(AddressPolicy addresses, ConnectorEndpoint endpoint, GatewayProperties properties) {
+        return () -> {
+            java.util.List<String> own = new java.util.ArrayList<>();
+            if (endpoint.configured()) {
+                own.addAll(addresses.literalsOf(ServerLinks.hostOf(endpoint.base())));
+            }
+            own.addAll(addresses.literalsOf(ServerLinks.hostOf(properties.publicUrl())));
+            return own.stream().distinct().toList();
+        };
+    }
+
+    @Bean
+    ForeignConnector foreignConnector(ServerLinks links, RegistryStore store, ConnectorEndpoint endpoint, IntermediaryTokens intermediaryTokens,
+                                      AddressPolicy addresses, GatewayProperties properties, Clock clock, JsonMapper gatewayJson) {
+        return new ForeignConnector(links, store, endpoint, intermediaryTokens.secrets(), addresses, ownAddresses(addresses, endpoint, properties), clock,
+                gatewayJson);
+    }
+
+    @Bean
+    ForeignServerAdmin foreignServerAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ServerAdmin servers,
+                                          ForeignConnector foreignConnector, ConnectorEndpoint endpoint, AddressPolicy addresses, ServerTls serverTls,
+                                          BrokerClient broker, IntermediaryTokens intermediaryTokens, ManifestValidator validator,
+                                          PolicyService policies, AuditLog audit, GatewayProperties properties, JsonMapper gatewayJson, Clock clock) {
+        ForeignServerAdmin.Broker systems = (system, requestId) -> {
+            try {
+                for (tools.jackson.databind.JsonNode entry : broker.systems(requestId)) {
+                    if (system.equals(entry.path("system").asString(null))) {
+                        java.util.Set<String> types = new java.util.LinkedHashSet<>();
+                        entry.path("supportedTypes").forEach(type -> types.add(type.asString()));
+                        return types;
+                    }
+                }
+                return null;
+            } catch (java.io.IOException e) {
+                throw new ForeignServerAdmin.BrokerUnavailable(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ForeignServerAdmin.BrokerUnavailable(e);
+            }
+        };
+        ForeignServerAdmin admin = new ForeignServerAdmin(store, registry, checks, servers, foreignConnector, endpoint, addresses,
+                ownAddresses(addresses, endpoint, properties), serverTls.trustDigest(), systems, intermediaryTokens.secrets(), validator, policies,
+                audit, properties.componentId(), gatewayJson, clock);
+        servers.useForeign(admin);
+        return admin;
+    }
+
+    @Bean
+    ForeignServerController foreignServerController(ForeignServerAdmin foreignServers, ServerAdmin servers, JsonMapper gatewayJson, FreshMfa mfa) {
+        return new ForeignServerController(foreignServers, servers, gatewayJson, mfa);
     }
 
     @Bean

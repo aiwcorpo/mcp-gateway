@@ -5,6 +5,28 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
+- Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
+  connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
+  and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change
+  need a fresh MFA (a change that only switches the server off does not). The connection of a foreign server is the leg from the connector to the
+  foreign server, and the gateway never decides it from the leg to the connector. Without `MCP_CONNECTOR_URL` the add is refused with
+  `422 connector_not_configured`; servers that exist keep working. Audited as `admin_change` with `foreign_server_created`,
+  `foreign_server_updated` (with `changedFields`, names only), `foreign_none_agents_allowed_enabled` and `config_rejected`. Not yet served for a
+  foreign server: the refusal of agents in the mode `none`, the rule that a call and policy data go to the connector again after
+  `409 config_missing`, and `adoptServer`.
+- New settings: `MCP_CONNECTOR_URL` (the address of the connector without a trailing slash, `https` with the same trust as `MCP_SERVER_TRUSTED_CAS`),
+  `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` (`http` to the connector, for Compose inside the Docker network of the gateway; a user credential travels this leg, so
+  never set it with Helm) and `MCP_CONNECTOR_CATALOG_WAIT` (30 s). The gateway does not start when `MCP_CONNECTOR_URL` plus `/s/` and the longest server id
+  plus `/mcp` is longer than 255 characters. The address of a foreign server is computed from `MCP_CONNECTOR_URL` each time it is read, so a changed
+  URL needs no change of the data.
+- Flyway migration `V20__foreign_servers.sql` adds the columns `kind`, `foreign_config`, `config_id`, `config_revision`, `last_push_at` and
+  `foreign_observation` to `servers`. It only adds; every existing row stays `kind = 'server'`. It follows `V19__server_connection_options.sql`. An
+  older instance that runs next to a new one does not know a foreign server and would pull its manifest from the connector address as a native
+  server: add the first foreign server after every instance runs this version.
+- `POST /admin/v1/servers` no longer takes a manifest with `source: adapter`: `422 manifest_invalid` with `manifestReason:
+  adapter_requires_foreign_registration`. Servers registered that way before keep working and cannot be taken over by this release. A manifest of a
+  server that needs no credential gives a `credential` of the registry without `type`.
+
 - Built on `mcp-contracts` 8.0.0 (a major release). Step 2 of the 8.0.0 rollout (CC-260) was the reading, storing and approval of the new
   manifest entries; this release also serves them: `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and
   `prompts/get` on `/mcp` and `/s/<serverId>/mcp` (items below). The claims `pty`, `act` and the agent fields of the data pushed to servers are

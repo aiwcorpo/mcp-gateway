@@ -46,6 +46,12 @@ final class AdminResponses {
 
     /** {@code manifestReason}: with reason manifest_invalid, why the manifest failed (C5 ServerRejected). */
     ResponseEntity<String> error(HttpStatus status, String requestId, String code, String reason, String manifestReason, String message) {
+        return error(status, requestId, code, reason, manifestReason, null, message);
+    }
+
+    /** {@code connectorReason}: with reason config_rejected, the reason the connector gave. */
+    ResponseEntity<String> error(HttpStatus status, String requestId, String code, String reason, String manifestReason, String connectorReason,
+                                 String message) {
         ObjectNode body = json.createObjectNode();
         body.put("error", code);
         if (reason != null) {
@@ -53,6 +59,9 @@ final class AdminResponses {
         }
         if (manifestReason != null) {
             body.put("manifestReason", manifestReason);
+        }
+        if (connectorReason != null) {
+            body.put("connectorReason", connectorReason);
         }
         if (message != null) {
             body.put("message", message.length() > 500 ? message.substring(0, 500) : message);

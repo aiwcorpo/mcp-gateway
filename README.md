@@ -59,6 +59,16 @@ A server can sit behind an intermediary gateway or reverse proxy. Three connecti
 
 Rolling deploy: an instance of an older version ignores these options and would send the internal JWT in `Authorization` to the intermediary. Set `jwtHeader` or `intermediary` on a server only after every instance runs this version, and remove them before any instance is rolled back.
 
+### Foreign servers through the connector
+
+A foreign MCP server (one that does not carry the starter library) is registered with `POST /admin/v1/foreign-servers`: its address, how the connector
+authenticates to it (`auth.mode` `user-secret`, `service-account` or `token-exchange`, each with the header and its template, or `none` with an
+acknowledgement), the selection of its tools, resources and prompts, and limits. The gateway stores the settings, pushes them to the connector and takes
+the manifest the connector builds; everything in it waits for approval as for any server. The gateway reaches the connector at
+`MCP_CONNECTOR_URL` plus `/s/<serverId>/mcp`, under the trust of `MCP_SERVER_TRUSTED_CAS` (or plain `http` with `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` inside
+the Compose network). A foreign server is never added at the address of the gateway or of the connector, and the value of a discovery header stays in the
+file `MCP_BOUND_SECRETS_DIR/<credentialRef>.json`, bound to the address, never in the database or the API.
+
 ## Tracing
 
 Off by default; no collector is needed. Set `MCP_OTLP_ENDPOINT` to the OTLP/HTTP traces URL of your collector, with the path, for example

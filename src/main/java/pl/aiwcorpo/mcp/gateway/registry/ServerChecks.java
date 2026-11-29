@@ -60,6 +60,18 @@ public final class ServerChecks implements DisposableBean {
 
     private static final Duration RETRY_AFTER_FAILURE = Duration.ofSeconds(5);
 
+    private volatile ForeignRegistration.Gate connector;
+    private volatile String connectorTrustDigest;
+
+    /**
+     * The connector that a foreign server is looked at through: the look is a push of its configuration, which the connector answers with what it
+     * saw of the foreign server, and a pull of the manifest it built. {@code trustDigest} is the digest the connector must report for its CAs.
+     */
+    public void useConnector(ForeignRegistration.Gate gate, String trustDigest) {
+        this.connector = gate;
+        this.connectorTrustDigest = trustDigest;
+    }
+
     private final RegistryStore store;
     private final RegistryService registry;
     private final ServerLinks links;
@@ -298,6 +310,9 @@ public final class ServerChecks implements DisposableBean {
 
     /** One look at a server, over the network and nothing else. */
     Observation observe(ServerConfig config, Instant now) {
+        if (config.isForeign()) {
+            return observeForeign(config, now);
+        }
         URI url = config.internalUrl();
         ServerLinks.Target target = new ServerLinks.Target(config.serverId(), url, config.options());
         ServerConfig.Connection approved = config.connection();
@@ -346,6 +361,68 @@ public final class ServerChecks implements DisposableBean {
         }
         return new Observation(ServerConfig.CERTIFICATE_CHANGED, "certificate_changed", null,
                 pendingOf(verdict.pendingMode(), presented, verdict.pendingReason(), now), false, null);
+    }
+
+    /**
+     * A look at a foreign server: the configuration is pushed again (the connector forgets it after 15 minutes without a push), and the answer
+     * says what the connector saw at the foreign server. The leg that is approved or proposed is the one from the connector to the foreign server.
+     */
+    private Observation observeForeign(ServerConfig config, Instant now) {
+        ForeignRegistration.Gate gate = connector;
+        if (gate == null) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+        }
+        ForeignRegistration.Pushed pushed = gate.push(config);
+        if (pushed.kind() == ForeignRegistration.Pushed.Kind.UNREACHABLE) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+        }
+        if (pushed.kind() == ForeignRegistration.Pushed.Kind.REJECTED) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "config_rejected");
+        }
+        if (!connectorTrustDigest.equals(pushed.ack().path("trustDigest").asString(null))) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_policy_mismatch");
+        }
+        tools.jackson.databind.JsonNode seen = pushed.ack().path("foreign");
+        ServerConfig.Connection approved = config.connection();
+        boolean plain = !config.foreign().foreignUrl().startsWith("https://");
+        switch (seen.path("status").asString("unreachable")) {
+            case "ok" -> { }
+            case "address_refused" -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_address_refused");
+            }
+            case "tls_handshake_failed" -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_tls_handshake_failed");
+            }
+            case "certificate_changed" -> {
+                ServerConfig.PendingConnection changed = ForeignRegistration.pending(seen.path("certificate"), plain, now);
+                ServerConfig.PendingConnection proposal = new ServerConfig.PendingConnection(changed.validatesAsCa() ? ServerTls.CA : ServerTls.PINNED,
+                        changed.fingerprint(), changed.subject(), changed.issuer(), changed.sans(), changed.notAfter(), changed.validatesAsCa(),
+                        "certificate_changed", now);
+                return new Observation(ServerConfig.CERTIFICATE_CHANGED, "certificate_changed", null, proposal, false, null);
+            }
+            default -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_unreachable");
+            }
+        }
+        ForeignRegistration.Pulled pulled = gate.pull(config.serverId());
+        if (pulled.kind() == ForeignRegistration.Pulled.Kind.PENDING) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "catalog_pending");
+        }
+        if (pulled.kind() == ForeignRegistration.Pulled.Kind.FAILED) {
+            boolean missing = pulled.status() == 409 && "config_missing".equals(pulled.error() == null ? null : pulled.error().path("error").asString(null));
+            return Observation.failed(ServerConfig.UNREACHABLE, missing ? "config_missing" : "manifest_unreachable");
+        }
+        if (approved == null) {
+            return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), ForeignRegistration.pending(seen.path("certificate"), plain, now),
+                    false, null);
+        }
+        ServerCertificate renewed = null;
+        tools.jackson.databind.JsonNode certificate = seen.path("certificate");
+        if (ServerTls.CA.equals(approved.tlsMode()) && certificate.isObject()
+                && !certificate.path("fingerprint").asString("").equals(approved.fingerprint())) {
+            renewed = ForeignRegistration.leaf(certificate);
+        }
+        return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), null, config.pendingConnection() != null, renewed);
     }
 
     private static Observation afterPull(ServerLinks.Pull pull, ServerConfig config, ServerConfig.PendingConnection pending,

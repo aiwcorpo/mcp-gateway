@@ -76,6 +76,22 @@ public final class ServerAdmin {
     private final Consumer<String> onDeleted;
     private final IntermediaryTokens intermediary;
     private final Map<String, Instant> refreshed = new ConcurrentHashMap<>();
+    private volatile ForeignHooks foreignHooks;
+
+    /** What a foreign server needs besides the registry when it is refreshed, approved or removed: its configuration at the connector. */
+    public interface ForeignHooks {
+        /** The configuration is pushed with a new revision, so the connector builds its catalog again before the manifest is pulled. */
+        void beforeRefresh(String serverId);
+
+        /** The approved trust of the leg to the foreign server is part of the configuration; it is pushed at once. */
+        void afterApproval(String serverId);
+
+        void afterDelete(ServerConfig removed);
+    }
+
+    public void useForeign(ForeignHooks hooks) {
+        this.foreignHooks = hooks;
+    }
 
     /**
      * @param refreshInterval the shortest time between two refreshes of one server (5 s, C5); a faster one is refused with the seconds to wait
@@ -357,6 +373,20 @@ public final class ServerAdmin {
         return "adapter".equals(manifest.path("source").asString(null)) ? ManifestValidator.ADAPTER_REQUIRES_FOREIGN_REGISTRATION : null;
     }
 
+    /** A foreign server that is refreshed has its configuration pushed first; any other server is only pulled. */
+    static void notifyRefresh(ServerConfig config, ForeignHooks hooks) {
+        if (config != null && config.isForeign() && hooks != null) {
+            hooks.beforeRefresh(config.serverId());
+        }
+    }
+
+    /** A foreign server that is removed also loses its configuration at the connector; the answer does not depend on that. */
+    static void notifyDeleted(ServerConfig removed, ForeignHooks hooks) {
+        if (removed.isForeign() && hooks != null) {
+            hooks.afterDelete(removed);
+        }
+    }
+
     /** The administrator named a system and the manifest claims another one (vectors server-connection/add-expected-system-*). */
     static boolean systemMismatch(String expectedSystem, String manifestSystem) {
         return expectedSystem != null && !expectedSystem.equals(manifestSystem);
@@ -423,6 +453,9 @@ public final class ServerAdmin {
                 return Outcome.of(Outcome.Status.PRECONDITION_FAILED);
             }
             ServerConfig before = current.get();
+            if (ForeignRules.updateServerRefusal(before.isForeign(), body).isPresent()) {
+                return Outcome.rejected("foreign_server_managed", "a foreign server changes through /admin/v1/foreign-servers; only enabled changes here");
+            }
             ServerConfig.Credential credential = before.credential();
             if (body.has("credential")) {
                 Optional<ServerConfig.Credential> parsed = credential(body.get("credential"));
@@ -504,8 +537,10 @@ public final class ServerAdmin {
                 return Outcome.of(Outcome.Status.NOT_FOUND);
             }
             ServerConfig before = current.get();
-            ConnectionRules.Approval verdict = ConnectionRules.approve(before.pendingConnection(), tlsMode, fingerprint,
-                    "https".equals(before.internalUrl().getScheme()), before.allowPlainHttp());
+            // For a foreign server the connection is the leg from the connector to the foreign server, so its address and flag decide.
+            boolean https = before.isForeign() ? before.foreign().foreignUrl().startsWith("https://") : "https".equals(before.internalUrl().getScheme());
+            boolean allowPlain = before.isForeign() ? before.foreign().allowPlainHttp() : before.allowPlainHttp();
+            ConnectionRules.Approval verdict = ConnectionRules.approve(before.pendingConnection(), tlsMode, fingerprint, https, allowPlain);
             if (verdict instanceof ConnectionRules.Approval.Refused refused) {
                 return refused.status() == 409 ? Outcome.conflict(refused.error()) : Outcome.rejected(refused.reason(), "the connection cannot be approved as " + tlsMode);
             }
@@ -529,6 +564,9 @@ public final class ServerAdmin {
             checks.forgetClient(replaced[0]);
         }
         applyHere();
+        if (foreignHooks != null && store.config(serverId).map(ServerConfig::isForeign).orElse(false)) {
+            foreignHooks.afterApproval(serverId);
+        }
         Optional<ServerConfig> after = checks.check(requestId, serverId);
         return after.<Outcome<Item>>map(config -> Outcome.ok(item(config))).orElseGet(() -> Outcome.of(Outcome.Status.NOT_FOUND));
     }
@@ -552,6 +590,7 @@ public final class ServerAdmin {
             long wait = Math.max(1, refreshInterval.minus(Duration.between(previous[0], now)).plusMillis(999).toSeconds());
             return new Outcome<>(Outcome.Status.TOO_MANY_REQUESTS, null, "refresh_too_frequent", Long.toString(wait));
         }
+        notifyRefresh(store.config(serverId).orElse(null), foreignHooks);
         Optional<ServerConfig> after = checks.check(requestId, serverId);
         return after.<Outcome<Item>>map(config -> Outcome.ok(item(config))).orElseGet(() -> Outcome.of(Outcome.Status.NOT_FOUND));
     }
@@ -644,10 +683,12 @@ public final class ServerAdmin {
         List<String> removedNamespaces = new ArrayList<>();
         boolean[] hadPolicies = {false};
         ServerConfig.Connection[] gone = {null};
+        ServerConfig[] removedConfig = {null};
         Outcome<Void> result = store.locked(serverId, tx -> {
             if (tx.config().isEmpty()) {
                 return Outcome.of(Outcome.Status.NOT_FOUND);
             }
+            removedConfig[0] = tx.config().get();
             gone[0] = tx.config().get().connection();
             var state = tx.lockPolicyState();
             removedNamespaces.addAll(tx.namespaces());
@@ -673,6 +714,7 @@ public final class ServerAdmin {
             }
             audit.emit(base(requestId, administrator, serverId).reason("server_deleted").outcome("ok"));
             intermediary.forget(serverId);
+            notifyDeleted(removedConfig[0], foreignHooks);
             removedScopes.forEach(removed -> audit.emit(base(requestId, administrator, serverId).reason("scope_mapping_entry_removed")
                     .outcome("ok").group(removed.group()).resource(new PendingCall.Resource(removed.type(), removed.local(), null))));
             removedOverrides.forEach(override -> audit.emit(base(requestId, administrator, serverId).reason("override_removed")
