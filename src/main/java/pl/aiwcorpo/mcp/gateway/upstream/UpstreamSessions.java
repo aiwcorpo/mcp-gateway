@@ -126,25 +126,27 @@ public class UpstreamSessions {
             throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no approved connection");
         }
         long generation = pushGenerations.getOrDefault(server.serverId(), 0L);
+        // The retry after a push belongs to the same call: the push and the second pass spend what the first one left of the upstream timeout.
+        long deadline = client(server).deadline();
         try {
-            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, false);
+            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, false,
+                    deadline);
         } catch (ConfigMissing missing) {
             // The one retry of the request, also for a lost session of tools/call: the connector refused before it did anything.
             if (!repush(server, generation)) {
                 throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no configuration and it could not be pushed",
                         CONFIG_MISSING);
             }
-            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, true);
+            return send(server, conversationKey, user, requestId, message, tool, resource, credential, repeatable, risk, action, admitted, true,
+                    deadline);
         }
     }
 
     private JsonNode send(McpServer server, String conversationKey, GatewayUser user, String requestId, ObjectNode message, String tool,
                           String resource, Credential credential, boolean repeatable, String risk, String action,
-                          java.util.function.BooleanSupplier admitted, boolean afterRepush) throws UpstreamException {
+                          java.util.function.BooleanSupplier admitted, boolean afterRepush, long deadline) throws UpstreamException {
         StreamableHttpClient client = client(server);
         String key = key(server, conversationKey);
-        // One deadline for the whole call: the requests it makes (initialize, a repetition after 409 or 404) share the upstream timeout.
-        long deadline = client.deadline();
         for (int attempt = 0; attempt < 2; attempt++) {
             Session session = ensure(server, client, key, user, requestId, deadline);
             // A new token for every send: the first one is spent when the server answers, whatever it answers (one-time jti).
