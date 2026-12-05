@@ -32,7 +32,7 @@ public final class InternalTokenIssuer {
     public static final String POLICY_DATA = "policy-data";
     public static final String CONNECTOR_CONFIG = "connector-config";
 
-    /** The value of {@code pty} for an autonomous agent (CC-260); a human carries no {@code pty}, and {@code user} is not a valid value. */
+    /** The value of {@code pty} for an autonomous agent; a human carries no {@code pty}, and {@code user} is not a valid value. */
     public static final String AGENT = "agent";
 
     private final SigningKeys keys;

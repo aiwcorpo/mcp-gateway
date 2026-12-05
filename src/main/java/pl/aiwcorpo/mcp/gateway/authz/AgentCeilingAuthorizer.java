@@ -100,7 +100,7 @@ public final class AgentCeilingAuthorizer implements ToolAuthorizer {
 
     /**
      * Whether an agent may make this call at all: not when the tool needs a confirmation (it has no authenticator) and not on a server whose
-     * administrator did not allow agents. A tool that needs a credential is let through: the broker judges the agent by {@code pty} (CC-261).
+     * administrator did not allow agents. A tool that needs a credential is let through: the broker judges the agent by {@code pty}.
      * Not an agent: always eligible.
      */
     public static boolean eligible(GatewayUser user, McpServer server, ToolDefinition tool) {

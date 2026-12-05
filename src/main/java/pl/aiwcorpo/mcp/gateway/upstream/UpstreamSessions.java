@@ -124,7 +124,7 @@ public class UpstreamSessions {
                          java.util.function.BooleanSupplier admitted) throws UpstreamException {
         sweep();
         if (user.isAgent() && !ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())) {
-            // pty is a closed-schema claim: an older server would answer 401 to it, so nothing is sent (CC-260, step 5).
+            // pty is a closed-schema claim: an older server would answer 401 to it, so nothing is sent.
             throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " is older than the contracts that carry agents",
                     CONTRACTS_VERSION_UNSUPPORTED);
         }

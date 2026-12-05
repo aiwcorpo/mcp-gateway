@@ -94,6 +94,8 @@ public final class TestMcpServer implements AutoCloseable {
     private final List<RecordedRequest> manifestReads = new CopyOnWriteArrayList<>();
     private final List<RecordedRequest> policyPushes = new CopyOnWriteArrayList<>();
     private volatile pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data heldPolicyData;
+    private volatile java.util.Set<String> heldAllowedClients;
+    private volatile java.util.Set<String> heldAllowedAgentClients;
     private volatile boolean policyPushFails;
     private volatile boolean policyPushIgnored;
     private final List<String> wellKnownPaths = new CopyOnWriteArrayList<>();
@@ -182,6 +184,8 @@ public final class TestMcpServer implements AutoCloseable {
     /** Forgets the policy data, as a restart does: the next tools/call is refused as policy_data_stale until the gateway pushes. */
     public void forgetPolicyData() {
         heldPolicyData = null;
+        heldAllowedClients = null;
+        heldAllowedAgentClients = null;
     }
 
     /** {@code POST /.well-known/mcp-policy-data} answers 503 while this is on: a push that does not reach the server. */
@@ -524,6 +528,8 @@ public final class TestMcpServer implements AutoCloseable {
         if (accepted) {
             heldPolicyData = new pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data(offered,
                     java.util.Optional.ofNullable(data.path("approvedPoliciesHash").asString(null)), true);
+            heldAllowedClients = stringSet(data.path("allowedClients"));
+            heldAllowedAgentClients = stringSet(data.path("allowedAgentClients"));
         }
         pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data now = heldPolicyData;
         pl.aiwcorpo.mcp.manifest.PolicyDataGate.Decision gate = pl.aiwcorpo.mcp.manifest.PolicyDataGate.decide(ownPoliciesHash(), now,
@@ -534,6 +540,12 @@ public final class TestMcpServer implements AutoCloseable {
         ack.put("gate", gate.allowed() ? "ok" : gate.reason());
         policyPushes.add(new RecordedRequest("POST", headers, body, null, null, 200, null, null, null));
         send(exchange, 200, "application/json", JSON.writeValueAsString(ack));
+    }
+
+    private static java.util.Set<String> stringSet(JsonNode array) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        array.forEach(item -> out.add(item.asString()));
+        return java.util.Set.copyOf(out);
     }
 
     /** The hash of the policies this server's own manifest declares; the gate compares it with what the gateway approved. */
@@ -750,6 +762,19 @@ public final class TestMcpServer implements AutoCloseable {
                             toolError("upstream_unavailable", "The server cannot evaluate this call now.")));
                 } else {
                     send(exchange, 200, "application/json", rpcError(message.get("id"), -32603, "Internal error", "upstream_unavailable"));
+                }
+                return;
+            }
+            java.util.Set<String> clients = heldAllowedClients;
+            java.util.Set<String> agentClients = heldAllowedAgentClients;
+            if (clients != null && !ClientGate.allows((String) auth.claims().get("pty"), (String) auth.claims().get("azp"), clients,
+                    agentClients == null ? java.util.Set.of() : agentClients)) {
+                record(exchange, headers, body, method, toolName, 200, "policy_forbid", sub, sessionIdOf(headers));
+                if ("tools/call".equals(method)) {
+                    audit(rid, auth.claims(), toolName, "denied", "access_denied", started);
+                    send(exchange, 200, "application/json", response(message.get("id"), toolError("access_denied", "You are not allowed to use this tool.")));
+                } else {
+                    send(exchange, 200, "application/json", rpcError(message.get("id"), -32602, "Invalid params", "policy_forbid"));
                 }
                 return;
             }

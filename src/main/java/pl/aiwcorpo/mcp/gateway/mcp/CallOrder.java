@@ -54,7 +54,7 @@ public final class CallOrder {
     }
 
     /**
-     * @param receiversQualify every receiver this call would send a token to is at contractsVersion 8.0.0 or later (CC-260, step 5): for an
+     * @param receiversQualify every receiver this call would send a token to is at contractsVersion 8.0.0 or later: for an
      *                         agent, whose token carries {@code pty}, asked after {@code toolEnabled} and before anything is sent to the server
      */
     public static Verdict decide(boolean mayCall, boolean visible, Supplier<KillSwitches.Status> killSwitch, BooleanSupplier toolEnabled, BooleanSupplier receiversQualify,
@@ -78,6 +78,10 @@ public final class CallOrder {
         if (!toolEnabled.getAsBoolean()) {
             return new Verdict("tool_disabled", "tool_disabled");
         }
+        // Network-free and permanent, so it comes before a refusal a later version of the receiver could lift.
+        if (!principalEligible.getAsBoolean()) {
+            return NOT_ELIGIBLE;
+        }
         if (!receiversQualify.getAsBoolean()) {
             return CONTRACTS_VERSION_UNSUPPORTED;
         }
@@ -86,9 +90,6 @@ public final class CallOrder {
         }
         if (!definitionIntact.getAsBoolean()) {
             return new Verdict("tool_disabled", "tool_disabled");
-        }
-        if (!principalEligible.getAsBoolean()) {
-            return NOT_ELIGIBLE;
         }
         if (!connected.getAsBoolean()) {
             return new Verdict("credential_required", "credential_required");

@@ -54,7 +54,7 @@ public class BrokerClient implements AuthenticatorPort {
         this.contractsVersion = contractsVersion;
     }
 
-    /** False for a broker that was not confirmed at 8.0.0 or later: it must not be sent a token with {@code pty} (CC-260, step 5). */
+    /** False for a broker that was not confirmed at 8.0.0 or later: it must not be sent a token with {@code pty}. */
     public boolean acceptsNewClaims() {
         return ContractsVersion.supportsNewClaims(contractsVersion);
     }
@@ -110,7 +110,7 @@ public class BrokerClient implements AuthenticatorPort {
             case 409 -> required(body, system, requestId);
             case 403 -> switch (String.valueOf(errorOf(body))) {
                 case "exchange_denied" -> new Resolution.Denied("exchange_denied");
-                // CC-261: an agent on a credential type or a system that is not for agents; C10 access_denied like a refused exchange.
+                // An agent on a credential type or a system that is not for agents; C10 access_denied like a refused exchange.
                 case "principal_not_eligible" -> new Resolution.Denied("principal_not_eligible");
                 default -> failed(status, requestId);
             };

@@ -5,11 +5,12 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
-- The internal JWT of an autonomous agent carries `pty: agent` (contracts 8.0.0, CC-260), to servers and to the broker; a person's token is unchanged.
-  Only a server whose approved manifest has `contractsVersion` 8.0.0 or later, and a broker confirmed at 8.0.0 or later in
-  `MCP_BROKER_CONTRACTS_VERSION`, is sent it. A `tools/call` of an agent to any other receiver is not sent: `upstream_unavailable`, audit reason
-  `contracts_version_unsupported`, decision deny. An agent no longer needs `principal_not_eligible` for a tool that needs a credential: the broker
-  decides by `pty`, and its `403 principal_not_eligible` reaches the agent as `access_denied`. A tool that needs a confirmation stays refused.
+- The internal JWT of an autonomous agent carries `pty: agent`, to servers and to the broker; a person's token is unchanged. It is sent only to a
+  server whose approved manifest has `contractsVersion` 8.0.0 or later and to a broker confirmed at 8.0.0 or later in `MCP_BROKER_CONTRACTS_VERSION`
+  (empty by default). A `tools/call` of an agent to any other receiver is not sent: `upstream_unavailable`, audit reason
+  `contracts_version_unsupported`, decision deny. An agent's `tools/list` leaves out such a server. A tool or resource template that needs a credential
+  is no longer refused to an agent by the gateway; the broker decides. Its `403 principal_not_eligible`, and a `409 credential_required`, reach the
+  agent as `access_denied` (`principal_not_eligible` in the audit), never as a link to the portal. A tool that needs a confirmation stays refused.
 - Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
   connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
   and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change
@@ -98,7 +99,7 @@ integration builds tag the image `m6-<short sha>`.
   same way (`maxRisk` does not limit reading) but not a template with `credential.required`, whatever the credential type (service account and token exchange too, as for tools until the principal type is emitted); that read is refused as `Resource not found` with the audit reason `principal_not_eligible`.
 - The claim `resource` (CC-260). `resources/read` goes to a server with `resource` equal to `params.uri` in its token, and to the broker's
   `resolve` for a template that needs a credential, and only when the receiver is known to take it: the `contractsVersion` of the approved
-  manifest of the server is at least 8.0.0, and for the broker `MCP_BROKER_CONTRACTS_VERSION` (new, empty by default) says it is. Otherwise
+  manifest of the server is at least 8.0.0, and for the broker `MCP_BROKER_CONTRACTS_VERSION` (empty by default) says it is. Otherwise
   nothing is sent: `-32603 upstream_unavailable` with the audit reason `contracts_version_unsupported`, and a server of an older contract has
   its resources and templates left out of the lists. Set `MCP_BROKER_CONTRACTS_VERSION=8.0.0` only after the broker was upgraded.
   The gate of the policy data (`409 policy_data_stale`, one push and one repeat) now also covers `resources/read`.

@@ -282,6 +282,10 @@ public class McpGatewayService {
 
     private List<ToolsPage.Entry<ObjectNode>> listFrom(CallContext ctx, McpServer server) throws RpcFailure {
         List<ToolsPage.Entry<ObjectNode>> out = new ArrayList<>();
+        if (ctx.user().isAgent() && !ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())) {
+            // The read would be refused by the sessions (pty cannot be sent), and a person waiting on the same read would fail with it.
+            return out;
+        }
         List<ToolDefinition> inScope = server.tools().values().stream().filter(t -> throughEndpoint(ctx, server, t)).toList();
         // Cedar is asked once per tool that is switched on at all, all of them side by side: this is what a long list costs most.
         List<ToolDefinition> switchedOn = inScope.stream().filter(t -> enabled(server, t)).toList();
@@ -576,7 +580,7 @@ public class McpGatewayService {
                         && (!server.credential().required() || credentials.brokerAcceptsNewClaims())),
                 () -> readDefinitions(ctx, server, tool, state),
                 () -> state.definition == null || state.definition == Verdict.INTACT,
-                // An agent has no authenticator to confirm with (CC-261).
+                // An agent has no authenticator to confirm with.
                 () -> AgentCeilingAuthorizer.eligible(ctx.user(), server, tool),
                 () -> resolveCredential(ctx, server, tool, state));
         if (!verdict.passes()) {
@@ -760,6 +764,12 @@ public class McpGatewayService {
             count(server, tool, "denied", "not_found_or_denied", System.nanoTime() - started);
             return errors.error("not_found_or_denied", ToolErrors.NOT_FOUND_OR_DENIED_MESSAGE);
         }
+        if ("credential_required".equals(reason) && ctx.user().isAgent()) {
+            // An agent cannot connect an account in the portal, so it is not sent there (the broker gave it nothing to use).
+            decisionEvent(ctx, server, tool, "deny", "principal_not_eligible", "access_denied");
+            return finish(ctx, server, tool, null, started, argsLength, "deny", "principal_not_eligible", null,
+                    errors.error("access_denied", "This agent may not call this tool."));
+        }
         if ("credential_required".equals(reason)) {
             decisionEvent(ctx, server, tool, "allow", null, null);
             Resolution.Required required = (Resolution.Required) state.resolution;
@@ -796,8 +806,9 @@ public class McpGatewayService {
                         errors.error("upstream_unavailable", "The credential service is unavailable. Try again later."));
             }
             case Resolution.Denied denied -> {
-                // The IdP refused the exchange: the user may not use this system. The answer names no group (CC-157). The gateway
-                // let the call through, the IdP refused: tool_call allow with outcome denied (CC-165).
+                // The broker refused: the IdP did not exchange the token, or the principal is an agent the system is not for
+                // (principal_not_eligible). The answer names no group (CC-157). The gateway let the call through, the broker
+                // refused: tool_call allow with outcome denied (CC-165).
                 decisionEvent(ctx, server, tool, "allow", null, null);
                 resolveEvent(ctx, server, tool, denied.reason(), "denied", "access_denied", null);
                 return finishDenied(null, ctx, server, tool, started, argsLength, denied.reason(),
