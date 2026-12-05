@@ -171,6 +171,18 @@ public final class AuditEvent {
         return put("definitionHash", hash);
     }
 
+    /** Hash of the definition that was in force before an automatic approval replaced it (admin_change, description_change_auto_approved). */
+    public AuditEvent definitionHashBefore(String hash) {
+        return put("definitionHashBefore", hash);
+    }
+
+    /** The security settings an admin_change changed: only the fields that changed, as they were and as they are (never the whole document). */
+    public AuditEvent settings(java.util.Map<String, Object> before, java.util.Map<String, Object> after) {
+        fields.put("settingsBefore", new LinkedHashMap<>(before));
+        fields.put("settingsAfter", new LinkedHashMap<>(after));
+        return this;
+    }
+
     /** Revision of the policy data the decision was made with (C7); 0 is not recorded: it names no data. */
     public AuditEvent policyRevision(long revision) {
         if (revision > 0) {

@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import jakarta.servlet.http.HttpServletRequest;
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
+import pl.aiwcorpo.mcp.gateway.confirm.AlwaysConfirmMarks;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
 import pl.aiwcorpo.mcp.gateway.registry.PrimitiveKind;
 import pl.aiwcorpo.mcp.gateway.registry.RegisteredEntry;
@@ -57,8 +58,15 @@ public class RegistryController {
     private final RegistryService registry;
     private final ServerRegistry servers;
     private final JsonMapper json;
+    private final AlwaysConfirmMarks marks;
 
     public RegistryController(RegistryService registry, ServerRegistry servers, JsonMapper json, FreshMfa mfa) {
+        this(registry, servers, json, mfa, null);
+    }
+
+    /** @param marks the tools marked to always need a code, shown on the list; null shows none */
+    public RegistryController(RegistryService registry, ServerRegistry servers, JsonMapper json, FreshMfa mfa, AlwaysConfirmMarks marks) {
+        this.marks = marks;
         this.mfa = mfa;
         this.registry = registry;
         this.servers = servers;
@@ -76,7 +84,8 @@ public class RegistryController {
             ObjectNode item;
             Optional<RegisteredServer> registered = registry.registered(server.serverId());
             if (registered.isPresent()) {
-                item = RegistryViews.server(json, registered.get(), false, registry.floors(server.serverId()), server.foreign());
+                java.util.Set<String> marked = marks == null ? java.util.Set.of() : marks.toolsOf(server.serverId());
+                item = RegistryViews.server(json, registered.get(), false, registry.floors(server.serverId()), server.foreign(), marked::contains);
             } else {
                 item = json.createObjectNode();
                 item.put("serverId", server.serverId());
@@ -224,8 +233,11 @@ public class RegistryController {
         if (registry.foreign(serverId) && "adapter".equals(waiting.source())) {
             body.put("riskHint", RegistryViews.riskHint(waiting.entry()));
         }
-        if (RegistryViews.lowers(waiting, registry.floors(serverId).getOrDefault(tool, 0), approved == null ? 0
-                : Risk.valueOf(approved.entry().path("risk").asString("READ_ONLY")).ordinal())) {
+        int floor = registry.floors(serverId).getOrDefault(tool, 0);
+        int approvedRisk = approved == null ? 0 : Risk.valueOf(approved.entry().path("risk").asString("READ_ONLY")).ordinal();
+        boolean foreignEntry = registry.foreign(serverId) && "adapter".equals(waiting.source());
+        if (foreignEntry ? RegistryViews.foreignLowers(pl.aiwcorpo.mcp.gateway.registry.ForeignRisk.hint(waiting.entry()).ordinal(), floor, approvedRisk)
+                : RegistryViews.lowers(waiting, floor, approvedRisk)) {
             body.put("riskLowered", true);
         }
         return ok(requestId, body);
@@ -261,7 +273,8 @@ public class RegistryController {
         // Lowering a risk widens access: the portal asks for a fresh MFA first, and the gateway checks it on the token it gets (CC-167).
         // A classification of a tool of a foreign server needs it too, a read included: a write that is called a read is the worst mistake, and
         // the foreign server can suggest it with an annotation.
-        if ((acceptRiskLowering || classification != null && classification.risk() != null && registry.foreign(serverId)) && !mfa.fresh(token)) {
+        if ((acceptRiskLowering || classification != null && classification.risk() != null && registry.foreign(serverId) || mfa.approvalsNeedFreshMfa())
+                && !mfa.fresh(token)) {
             mfa.refused(token, requestId, "approveTool");
             return error(HttpStatus.UNAUTHORIZED, requestId, "step_up_required", null, null);
         }
@@ -358,6 +371,14 @@ public class RegistryController {
         String requestId = requestId(request);
         if (!administrator(token)) {
             return error(HttpStatus.FORBIDDEN, requestId, "access_denied", null, null);
+        }
+        if (mfa.approvalsNeedFreshMfa() && !mfa.fresh(token)) {
+            mfa.refused(token, requestId, switch (kind) {
+                case RESOURCE -> "approveResource";
+                case RESOURCE_TEMPLATE -> "approveResourceTemplate";
+                case PROMPT -> "approvePrompt";
+            });
+            return error(HttpStatus.UNAUTHORIZED, requestId, "step_up_required", null, null);
         }
         byte[] raw = request.getInputStream().readNBytes(4097);
         String hash;

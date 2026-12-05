@@ -24,6 +24,7 @@ import pl.aiwcorpo.mcp.gateway.server.McpServer;
 import pl.aiwcorpo.mcp.gateway.server.Risk;
 import pl.aiwcorpo.mcp.gateway.server.ServerRegistry;
 import pl.aiwcorpo.mcp.gateway.server.ToolDefinition;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsService;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -118,13 +119,24 @@ public final class RegistryService {
         UNVERIFIED
     }
 
+    /**
+     * A definition the gateway approved by itself because only its title and description changed; {@code kind} is null for a tool. The hashes are
+     * the approved one and the new one, for the audit event.
+     */
+    record AutoApproval(PrimitiveKind kind, String name, String hashBefore, String hashAfter) {
+    }
+
     /** The approved and the pending entry of a tool for the diff of the portal. */
     public record PendingView(RegisteredTool.Approved approved, RegisteredTool.Pending pending) {
     }
 
     /** What storing a pulled manifest did, for the events that follow it. */
     record Stored(RegistryPlanner.Plan plan, RegistryPlanner.EntryPlan entries, PolicyPlan policies, boolean hadApprovedPolicies,
-                  String namespaceConflict) {
+                  String namespaceConflict, List<AutoApproval> autoApproved) {
+        Stored(RegistryPlanner.Plan plan, RegistryPlanner.EntryPlan entries, PolicyPlan policies, boolean hadApprovedPolicies, String namespaceConflict) {
+            this(plan, entries, policies, hadApprovedPolicies, namespaceConflict, List.of());
+        }
+
         boolean conflict() {
             return namespaceConflict != null;
         }
@@ -147,6 +159,7 @@ public final class RegistryService {
     private final java.time.Duration unverifiedAfter;
     private final java.time.Clock clock;
     private final Map<String, PolicyCheck> checks = new ConcurrentHashMap<>();
+    private volatile java.util.function.Supplier<SecuritySettingsService.Effective> settings = () -> null;
 
     /** What the checks of the live policies of a server have found: when one last verified them, and how many failed since. */
     private static final class PolicyCheck {
@@ -184,6 +197,16 @@ public final class RegistryService {
         this.componentId = componentId;
         this.json = json;
         this.policies = policies;
+    }
+
+    /** The security settings in force, asked for before a pending definition is looked at; without them nothing is approved automatically. */
+    public void useSettings(java.util.function.Supplier<SecuritySettingsService.Effective> source) {
+        this.settings = source;
+    }
+
+    private boolean autoAccepting() {
+        SecuritySettingsService.Effective effective = settings.get();
+        return effective != null && effective.autoAcceptsDescriptionChanges();
     }
 
     /** Told whenever the state this instance holds of a server changed: a registration, an approval, a removal, a change made elsewhere. */
@@ -285,9 +308,9 @@ public final class RegistryService {
                          String credentialJson) {
         Map<String, RegisteredTool> existing = tx.tools();
         Map<String, Integer> floors = tx.floors();
-        RegistryPlanner.Plan plan = RegistryPlanner.plan(manifest, credentialJson, existing, floors, adapter, foreign, adopting);
+        RegistryPlanner.Plan planned = RegistryPlanner.plan(manifest, credentialJson, existing, floors, adapter, foreign, adopting);
         Map<PrimitiveKind, Map<String, RegisteredEntry>> existingEntries = tx.entries();
-        RegistryPlanner.EntryPlan entryPlan = RegistryPlanner.planEntries(manifest, existingEntries, adapter);
+        RegistryPlanner.EntryPlan plannedEntries = RegistryPlanner.planEntries(manifest, existingEntries, adapter);
         PolicyPlan policyPlan = null;
         boolean hadApproved = false;
         if (!adapter) {
@@ -295,7 +318,7 @@ public final class RegistryService {
             // name that another server would need; it is refused only for a name that has an approved owner.
             String namespace = manifest.path("policies").path("namespace").asString();
             if (tx.namespaceOwner(namespace).filter(owner -> !owner.equals(serverId)).isPresent()) {
-                return new Stored(plan, entryPlan, null, false, namespace);
+                return new Stored(planned, plannedEntries, null, false, namespace);
             }
             StoredPolicies current = tx.policies();
             hadApproved = current.approved();
@@ -304,6 +327,11 @@ public final class RegistryService {
                 tx.savePolicies(policyPlan.next());
             }
         }
+        boolean policiesPending = policyPlan != null && policyPlan.next() != null ? policyPlan.next().pending() : tx.policies().pending();
+        List<AutoApproval> auto = new java.util.ArrayList<>();
+        RegistryPlanner.Plan plan = autoAcceptTools(planned, manifest.path("system").asString(), foreign, policiesPending, auto);
+        RegistryPlanner.EntryPlan entryPlan = autoAcceptEntries(plannedEntries, existingEntries, manifest.path("system").asString(),
+                validator.credentialJson(manifest), policiesPending, auto);
         if (tx.server().map(RegistryStore.StoredServer::manifest).filter(manifest::equals).isEmpty()) {
             tx.saveServer(manifest, adapter ? "adapter" : "manifest");
         }
@@ -328,12 +356,82 @@ public final class RegistryService {
         if (plan.risks().entrySet().stream().anyMatch(risk -> risk.getValue() > floors.getOrDefault(risk.getKey(), -1))) {
             tx.raiseFloors(plan.risks());
         }
-        return new Stored(plan, entryPlan, policyPlan, hadApproved, null);
+        return new Stored(plan, entryPlan, policyPlan, hadApproved, null, List.copyOf(auto));
+    }
+
+    /**
+     * With the setting on, a tool this pull just made pending whose only difference from the approved one is its text is approved at once
+     * (the rule is {@link DescriptionAutoAccept}); it is then no longer a submitted definition. Any other tool stays pending.
+     */
+    private RegistryPlanner.Plan autoAcceptTools(RegistryPlanner.Plan plan, String system, boolean foreign, boolean policiesPending, List<AutoApproval> auto) {
+        if (plan.changes().isEmpty() || !autoAccepting()) {
+            return plan;
+        }
+        Map<String, RegisteredTool> tools = new LinkedHashMap<>(plan.tools());
+        List<RegistryPlanner.Change> changes = new java.util.ArrayList<>(plan.changes());
+        for (RegistryPlanner.Change change : plan.changes()) {
+            RegisteredTool tool = tools.get(change.tool());
+            if (!"definition_submitted".equals(change.kind()) || tool == null || tool.pending() == null || tool.approved() == null
+                    || !change.hash().equals(tool.pending().hash())) {
+                continue;
+            }
+            if (DescriptionAutoAccept.tool(system, tool.approved(), tool.pending(), foreign, policiesPending).isPresent()) {
+                tools.put(tool.name(), approvedAsBefore(tool));
+                changes.remove(change);
+                auto.add(new AutoApproval(null, tool.name(), tool.approved().hash(), tool.pending().hash()));
+            }
+        }
+        return auto.isEmpty() ? plan : new RegistryPlanner.Plan(tools, List.copyOf(changes), plan.risks());
+    }
+
+    /** The pending definition in force, with the classification of the approved one: nobody classified the new text. */
+    private RegisteredTool approvedAsBefore(RegisteredTool tool) {
+        RegisteredTool.Approved approved = tool.approved();
+        RegisteredTool.Pending pending = tool.pending();
+        JsonNode entry = pending.entry();
+        if (approved.classifiedBy() != null) {
+            ObjectNode classified = ((ObjectNode) entry).deepCopy();
+            classified.set("risk", approved.entry().path("risk"));
+            classified.set("action", approved.entry().path("action"));
+            entry = classified;
+        }
+        return new RegisteredTool(tool.name(), new RegisteredTool.Approved(entry, pending.hash(), pending.version(), pending.credentialJson(),
+                approved.classifiedBy(), approved.classifiedAt()), null);
+    }
+
+    /** The same for the resources, templates and prompts of a manifest. */
+    private RegistryPlanner.EntryPlan autoAcceptEntries(RegistryPlanner.EntryPlan plan, Map<PrimitiveKind, Map<String, RegisteredEntry>> existing,
+                                                        String system, String credentialJson, boolean policiesPending, List<AutoApproval> auto) {
+        if (plan.changes().isEmpty() || !autoAccepting()) {
+            return plan;
+        }
+        Map<PrimitiveKind, Map<String, RegisteredEntry>> entries = new java.util.EnumMap<>(PrimitiveKind.class);
+        plan.entries().forEach((kind, byName) -> entries.put(kind, new LinkedHashMap<>(byName)));
+        List<RegistryPlanner.EntryChange> changes = new java.util.ArrayList<>(plan.changes());
+        int before = auto.size();
+        for (RegistryPlanner.EntryChange change : plan.changes()) {
+            if (!"definition_submitted".equals(change.event())) {
+                continue;
+            }
+            RegisteredEntry entry = entries.get(change.kind()).get(change.name());
+            if (entry == null || entry.pending() == null || entry.approved() == null || !change.hash().equals(entry.pending().hash())) {
+                continue;
+            }
+            if (DescriptionAutoAccept.entry(change.kind(), system, credentialJson, entry.approved(), entry.pending(), policiesPending).isPresent()) {
+                RegisteredEntry.Pending pending = entry.pending();
+                entries.get(change.kind()).put(change.name(), new RegisteredEntry(change.kind(), change.name(),
+                        new RegisteredEntry.Approved(pending.entry(), pending.hash(), pending.version()), null));
+                changes.remove(change);
+                auto.add(new AutoApproval(change.kind(), change.name(), entry.approved().hash(), pending.hash()));
+            }
+        }
+        return auto.size() == before ? plan : new RegistryPlanner.EntryPlan(entries, List.copyOf(changes));
     }
 
     /** The events of what a pulled manifest changed. */
     void recordPulled(String requestId, String serverId, Stored stored) {
         stored.plan().changes().forEach(change -> changed(requestId, serverId, change));
+        stored.autoApproved().forEach(approval -> autoApproved(requestId, serverId, approval));
         stored.entries().changes().forEach(change -> audit.emit(entryEvent(requestId, serverId, change.kind(), change.name())
                 .reason(change.event()).definitionHash(change.hash()).outcome("ok")));
         PolicyPlan policyPlan = stored.policies();
@@ -913,10 +1011,13 @@ public final class RegistryService {
                                      Map<String, String> changedHashes) {
         boolean[] touched = {false};
         String presented = presentedSource(server);
+        boolean accepting = autoAccepting();
+        List<AutoApproval> auto = new java.util.ArrayList<>();
         store.locked(server.serverId(), tx -> {
             if (tx.config().isEmpty()) {
                 return null;
             }
+            boolean policiesPending = tx.policies().pending();
             Map<String, RegisteredTool> tools = tx.tools();
             verdicts.forEach((name, verdict) -> {
                 RegisteredTool tool = tools.get(name);
@@ -950,8 +1051,15 @@ public final class RegistryService {
                     }
                     // The schema wants a SemVer; a value that is none must not look like the approved version in the diff.
                     String version = valid ? serverVersion : serverVersion == null ? tool.approved().version() : "0.0.0-invalid";
-                    tx.saveTool(tool.withPending(new RegisteredTool.Pending(full, changedHashes.get(name), version, "changed", presented,
-                            tool.approved().credentialJson())));
+                    RegisteredTool waiting = tool.withPending(new RegisteredTool.Pending(full, changedHashes.get(name), version, "changed", presented,
+                            tool.approved().credentialJson()));
+                    if (accepting && DescriptionAutoAccept.tool(server.system(), waiting.approved(), waiting.pending(), server.foreign(), policiesPending)
+                            .isPresent()) {
+                        tx.saveTool(approvedAsBefore(waiting));
+                        auto.add(new AutoApproval(null, name, waiting.approved().hash(), waiting.pending().hash()));
+                    } else {
+                        tx.saveTool(waiting);
+                    }
                     touched[0] = true;
                 }
             });
@@ -959,6 +1067,7 @@ public final class RegistryService {
         });
         if (touched[0]) {
             take(server.serverId());
+            auto.forEach(approval -> autoApproved(UuidV7.next(), server.serverId(), approval));
         }
     }
 
@@ -1050,6 +1159,14 @@ public final class RegistryService {
     private static boolean sameToolsAndPolicies(RegisteredServer a, RegisteredServer b) {
         return new RegisteredServer(a.serverId(), a.system(), a.version(), null, a.source(), a.tools(), a.policies(), Map.of(), null)
                 .equals(new RegisteredServer(b.serverId(), b.system(), b.version(), null, b.source(), b.tools(), b.policies(), Map.of(), null));
+    }
+
+    /** The gateway approved the new text by itself: no administrator, the hash that was in force and the one that is. */
+    private void autoApproved(String requestId, String serverId, AutoApproval approval) {
+        AuditEvent event = approval.kind() == null ? AuditEvent.of("admin_change", requestId, componentId).server(serverId).tool(approval.name())
+                : entryEvent(requestId, serverId, approval.kind(), approval.name());
+        audit.emit(event.reason("description_change_auto_approved").definitionHashBefore(approval.hashBefore()).definitionHash(approval.hashAfter())
+                .outcome("ok"));
     }
 
     private void changed(String requestId, String serverId, RegistryPlanner.Change change) {

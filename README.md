@@ -77,6 +77,21 @@ Settings of the leg to the connector (the gateway reads nothing else about it):
 | `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` | `false` | `http` to the connector. Only for Compose inside the Docker network of the gateway: a user credential travels this leg. |
 | `MCP_CONNECTOR_CATALOG_WAIT` | `30s` | How long an add waits while the connector answers `503 catalog_pending` for the manifest it is still building. |
 
+Security settings. The window of the fresh MFA, the confirmation levels, the approvals that always need a fresh MFA and the automatic acceptance of
+description changes are one stored document, read and written by a platform administrator with `GET` and `PUT /admin/v1/settings/security` (`ETag`
+and `If-Match`). The operator sets the bounds and the starting values; an installation that sets nothing behaves as before, with a window of 300 s.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MCP_DEPLOYMENT_PROFILE` | `enterprise` | `enterprise` or `cloud`; any other value stops the start. In `cloud` the administrator of the account moves inside the whole range. |
+| `MCP_ADMIN_MFA_MAX_AGE_CAP` | `300` in `enterprise`, `900` in `cloud` | Upper bound of the window of the fresh MFA, an integer from 300 to 900. Anything else stops the start. |
+| `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`, `MCP_CONFIRMATION_USER_CHOICE` | profile | Starting values of the confirmation policy; the floor is also the lowest floor an administrator can write. |
+| `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` | `false` in `enterprise`, `true` in `cloud` | Whether an administrator may switch on the automatic acceptance of a change that only touches `title` or `description`. |
+| `MCP_ADMIN_MFA_OFF` | `false` | Development only: every token counts as a fresh MFA. The gateway does not start with `true` outside dev mode (the `devstack` profile and `allow-test-keys`). |
+
+A stored value outside the bounds that apply now is read as the nearest value inside them, and at start the gateway writes that value back and audits it
+(`security_settings_clamped`), so it does not return when the operator widens the bounds.
+
 The gateway pushes the configuration of a foreign server to `POST /s/<serverId>/.well-known/mcp-connector-config` (and removes it with `DELETE`), with
 an internal token of the use `connector-config` whose `prv` is the revision of the body. The push happens before the connection is approved and whether
 or not the server is enabled, and again at every look of the loop, because the connector forgets a configuration after 15 minutes without a push. A

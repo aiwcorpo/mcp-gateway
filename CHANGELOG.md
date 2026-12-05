@@ -5,6 +5,25 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
+- Security settings (contracts 9.0.0): `GET` and `PUT /admin/v1/settings/security` read and write one stored document with the window of the fresh MFA
+  (`adminMfaMaxAge`, 300 to 900 s), the confirmation floor, default and user choice, `requireMfaForAllApprovals` and
+  `autoAcceptDescriptionChanges`, with `ETag` and `If-Match` (`428`, `412`), inside bounds that the response lists. A write that loosens anything needs a
+  fresh MFA judged with the window in force before the write. The fixed 300 s of the fresh MFA is gone: every operation that asks for it uses the stored
+  window, on the next request of every instance. With `requireMfaForAllApprovals` every approval of a tool, resource, resource template and prompt needs a
+  fresh MFA. Migration `V21`. New operator settings: `MCP_DEPLOYMENT_PROFILE`, `MCP_ADMIN_MFA_MAX_AGE_CAP`, `MCP_ADMIN_MFA_OFF` (dev mode only, the
+  gateway refuses to start with it otherwise), `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` and `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`,
+  `MCP_CONFIRMATION_USER_CHOICE` as starting values and lower bound. Nothing changes for an installation that sets nothing. At start the gateway writes a
+  stored value that is outside the bounds back inside them and audits it as `security_settings_clamped`; changes are `security_settings_changed` with
+  `settingsBefore` and `settingsAfter`.
+- With `autoAcceptDescriptionChanges` on, a pending tool, resource, resource template or prompt whose only difference from the approved definition is
+  `title` or `description` is approved by the gateway (audit `description_change_auto_approved`, `definitionHashBefore` and `definitionHash`, no actor). Off by
+  default. Tool descriptions are read by the model, so this accepts a text nobody has read: check it before switching it on. It never applies to a first
+  approval, to any other changed member, to a rising risk or hint, to hidden characters, while policies wait, or while `requireMfaForAllApprovals` is on.
+- A tool whose approved risk is `UPDATE` or `DESTRUCTIVE` can be marked to always need a confirmation code: `PUT` and `DELETE
+  /admin/v1/registry/servers/{serverId}/tools/{tool}/always-confirm`, `GET /admin/v1/always-confirm`, `alwaysConfirm` in the registry list. Removing the
+  mark needs a fresh MFA. The marks are stored (migration `V21`); a code is not yet asked for because of a mark until the confirmation rule reads
+  `AlwaysConfirmMarks`.
+- The registry list shows `riskLowered` for a pending tool of a foreign server only when its `riskHint` is below the floor of the name.
 - Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
   connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
   and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change

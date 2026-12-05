@@ -210,7 +210,7 @@ public class RegistryStore {
          */
         public void deleteAll() {
             wrote = true;
-            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "registry_policies",
+            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_policies",
                     "registry_namespaces", "registry_servers", "servers")) {
                 jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(serverId).update();
             }
@@ -234,7 +234,7 @@ public class RegistryStore {
          */
         public void purgeLeftovers() {
             wrote = true;
-            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "registry_policies",
+            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_policies",
                     "registry_namespaces", "registry_servers")) {
                 jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(serverId).update();
             }

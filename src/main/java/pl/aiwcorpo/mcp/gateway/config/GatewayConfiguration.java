@@ -62,7 +62,13 @@ import pl.aiwcorpo.mcp.gateway.confirm.RedisConfirmationStore;
 import pl.aiwcorpo.mcp.gateway.auth.PublicUrls;
 import pl.aiwcorpo.mcp.gateway.auth.ResourceMetadata;
 import pl.aiwcorpo.mcp.gateway.authz.CedarToolAuthorizer;
+import pl.aiwcorpo.mcp.gateway.admin.AlwaysConfirmController;
 import pl.aiwcorpo.mcp.gateway.admin.FreshMfa;
+import pl.aiwcorpo.mcp.gateway.admin.SecuritySettingsController;
+import pl.aiwcorpo.mcp.gateway.confirm.AlwaysConfirmMarks;
+import pl.aiwcorpo.mcp.gateway.settings.OperatorSettings;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsService;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsStore;
 import pl.aiwcorpo.mcp.gateway.admin.PolicyController;
 import pl.aiwcorpo.mcp.gateway.admin.ForeignServerController;
 import pl.aiwcorpo.mcp.gateway.admin.ServerController;
@@ -815,10 +821,11 @@ public class GatewayConfiguration {
     @Bean
     RegistryService registryService(ServerRegistry servers, RegistryStore store, ManifestFetcher fetcher, ManifestValidator validator,
                                     DefinitionGuard guard, DefinitionCheck definitionCheck, AuditLog audit, GatewayProperties properties,
-                                    JsonMapper gatewayJson, PolicyService policies) {
+                                    JsonMapper gatewayJson, PolicyService policies, SecuritySettingsService securitySettings) {
         RegistryService registry = new RegistryService(servers, store, validator, fetcher, guard, definitionCheck, audit,
                 properties.componentId(), gatewayJson, policies, properties.registry().policyCheckFailures(),
                 properties.registry().policyCheckMaxAge(), Clock.systemUTC());
+        registry.useSettings(securitySettings::effective);
         store.reconcileForeignAddresses();
         registry.load();
         return registry;
@@ -901,8 +908,48 @@ public class GatewayConfiguration {
     }
 
     @Bean
-    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit) {
-        return new FreshMfa(properties.admin().mfaAcrValues(), properties.admin().mfaAmrValues(), clock, audit, properties.componentId());
+    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit, SecuritySettingsService securitySettings) {
+        return new FreshMfa(properties.admin().mfaAcrValues(), properties.admin().mfaAmrValues(), clock, audit, properties.componentId(),
+                securitySettings::effective);
+    }
+
+    /** The bounds the operator fixed; a value the gateway cannot accept stops the start. The freshness check may be off only in dev mode (both consents). */
+    @Bean
+    OperatorSettings operatorSettings(GatewayProperties properties, org.springframework.core.env.Environment environment) {
+        boolean devMode = DevstackGuard.devstackActive(environment) && properties.internalJwt().allowTestKeys();
+        return OperatorSettings.read(environment::getProperty, devMode);
+    }
+
+    @Bean
+    SecuritySettingsStore securitySettingsStore(JdbcClient jdbc, JsonMapper gatewayJson) {
+        return new SecuritySettingsStore(jdbc, gatewayJson);
+    }
+
+    /** At start a stored value outside the bounds of the moment is written back inside them; of several instances only one writes and audits it. */
+    @Bean
+    SecuritySettingsService securitySettingsService(SecuritySettingsStore store, OperatorSettings operator, JsonMapper gatewayJson, AuditLog audit,
+                                                    GatewayProperties properties) {
+        SecuritySettingsService service = new SecuritySettingsService(store, operator, gatewayJson, audit, properties.componentId());
+        service.clampStoredSettings();
+        return service;
+    }
+
+    @Bean
+    SecuritySettingsController securitySettingsController(SecuritySettingsService securitySettings, JsonMapper gatewayJson,
+                                                          @Qualifier("requestJson") JsonMapper requestJson, FreshMfa mfa) {
+        return new SecuritySettingsController(securitySettings, gatewayJson, requestJson, mfa);
+    }
+
+    /** The marks of tools that always need a code; the rule that decides a call asks {@link AlwaysConfirmMarks#isMarked}. */
+    @Bean
+    AlwaysConfirmMarks alwaysConfirmMarks(JdbcClient jdbc, GatewayProperties properties) {
+        return new AlwaysConfirmMarks(jdbc, properties.mcp().killSwitchCacheTtl(), System::nanoTime);
+    }
+
+    @Bean
+    AlwaysConfirmController alwaysConfirmController(AlwaysConfirmMarks marks, RegistryService registry, AuditLog audit, GatewayProperties properties,
+                                                    JsonMapper gatewayJson, FreshMfa mfa) {
+        return new AlwaysConfirmController(marks, registry, audit, properties.componentId(), gatewayJson, mfa);
     }
 
     @Bean
@@ -921,7 +968,8 @@ public class GatewayConfiguration {
     }
 
     @Bean
-    RegistryController registryController(RegistryService registry, ServerRegistry servers, JsonMapper gatewayJson, FreshMfa mfa) {
-        return new RegistryController(registry, servers, gatewayJson, mfa);
+    RegistryController registryController(RegistryService registry, ServerRegistry servers, JsonMapper gatewayJson, FreshMfa mfa,
+                                          AlwaysConfirmMarks marks) {
+        return new RegistryController(registry, servers, gatewayJson, mfa, marks);
     }
 }
