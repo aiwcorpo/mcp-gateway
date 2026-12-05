@@ -14,6 +14,7 @@ import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
 import pl.aiwcorpo.mcp.gateway.broker.Credential;
 import pl.aiwcorpo.mcp.gateway.jwt.InternalTokenIssuer;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
+import pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion;
 import pl.aiwcorpo.mcp.gateway.server.McpServer;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -122,6 +123,11 @@ public class UpstreamSessions {
                          String tool, String resource, Credential credential, boolean repeatable, String risk, String action,
                          java.util.function.BooleanSupplier admitted) throws UpstreamException {
         sweep();
+        if (user.isAgent() && !ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())) {
+            // pty is a closed-schema claim: an older server would answer 401 to it, so nothing is sent (CC-260, step 5).
+            throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " is older than the contracts that carry agents",
+                    CONTRACTS_VERSION_UNSUPPORTED);
+        }
         if (!server.connectionApproved()) {
             throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, server.serverId() + " has no approved connection");
         }
@@ -206,6 +212,7 @@ public class UpstreamSessions {
     }
 
     static final String CONFIG_MISSING = "config_missing";
+    static final String CONTRACTS_VERSION_UNSUPPORTED = "contracts_version_unsupported";
     private static final Duration PUSH_COOLDOWN = Duration.ofSeconds(3);
 
     /** Raised inside one pass of a request when the connector has no configuration for a foreign server; the caller pushes and goes once more. */

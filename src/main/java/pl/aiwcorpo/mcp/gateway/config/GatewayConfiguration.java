@@ -464,7 +464,7 @@ public class GatewayConfiguration {
             throw new IllegalStateException("gateway.broker.url must be https (mTLS, C4)");
         }
         return new BrokerClient(broker.url(), tracing.wrap(tls.clientFor(broker.tlsName(), broker.timeout()), OutboundTracing.BROKER),
-                tokens, gatewayJson, broker.timeout());
+                tokens, gatewayJson, broker.timeout(), broker.confirmedContractsVersion());
     }
 
     @Bean

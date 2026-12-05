@@ -24,6 +24,7 @@ public final class CallOrder {
     private static final Verdict PASSES = new Verdict(null, null);
     private static final Verdict NOT_GRANTED = new Verdict("not_found_or_denied", "not_granted");
     private static final Verdict FILTER_SCOPE = new Verdict("not_found_or_denied", "filter_scope");
+    private static final Verdict CONTRACTS_VERSION_UNSUPPORTED = new Verdict("upstream_unavailable", "contracts_version_unsupported");
     private static final Verdict NOT_ELIGIBLE = new Verdict("access_denied", "principal_not_eligible");
 
     private CallOrder() {
@@ -49,6 +50,15 @@ public final class CallOrder {
      */
     public static Verdict decide(boolean mayCall, boolean visible, Supplier<KillSwitches.Status> killSwitch, BooleanSupplier toolEnabled, BooleanSupplier serverAvailable,
                                  BooleanSupplier definitionIntact, BooleanSupplier principalEligible, BooleanSupplier connected) {
+        return decide(mayCall, visible, killSwitch, toolEnabled, () -> true, serverAvailable, definitionIntact, principalEligible, connected);
+    }
+
+    /**
+     * @param receiversQualify every receiver this call would send a token to is at contractsVersion 8.0.0 or later (CC-260, step 5): for an
+     *                         agent, whose token carries {@code pty}, asked after {@code toolEnabled} and before anything is sent to the server
+     */
+    public static Verdict decide(boolean mayCall, boolean visible, Supplier<KillSwitches.Status> killSwitch, BooleanSupplier toolEnabled, BooleanSupplier receiversQualify,
+                                 BooleanSupplier serverAvailable, BooleanSupplier definitionIntact, BooleanSupplier principalEligible, BooleanSupplier connected) {
         if (!mayCall) {
             return NOT_GRANTED;
         }
@@ -67,6 +77,9 @@ public final class CallOrder {
         }
         if (!toolEnabled.getAsBoolean()) {
             return new Verdict("tool_disabled", "tool_disabled");
+        }
+        if (!receiversQualify.getAsBoolean()) {
+            return CONTRACTS_VERSION_UNSUPPORTED;
         }
         if (!serverAvailable.getAsBoolean()) {
             return new Verdict("upstream_unavailable", "upstream_unavailable");

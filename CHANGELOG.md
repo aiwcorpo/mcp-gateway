@@ -5,6 +5,11 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
+- The internal JWT of an autonomous agent carries `pty: agent` (contracts 8.0.0, CC-260), to servers and to the broker; a person's token is unchanged.
+  Only a server whose approved manifest has `contractsVersion` 8.0.0 or later, and a broker confirmed at 8.0.0 or later in
+  `MCP_BROKER_CONTRACTS_VERSION`, is sent it. A `tools/call` of an agent to any other receiver is not sent: `upstream_unavailable`, audit reason
+  `contracts_version_unsupported`, decision deny. An agent no longer needs `principal_not_eligible` for a tool that needs a credential: the broker
+  decides by `pty`, and its `403 principal_not_eligible` reaches the agent as `access_denied`. A tool that needs a confirmation stays refused.
 - Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
   connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
   and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change

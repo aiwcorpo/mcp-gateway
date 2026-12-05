@@ -41,6 +41,7 @@ import pl.aiwcorpo.mcp.gateway.confirm.OperationDescription;
 import pl.aiwcorpo.mcp.gateway.confirm.PendingCall;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
 import pl.aiwcorpo.mcp.gateway.killswitch.KillSwitches;
+import pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion;
 import pl.aiwcorpo.mcp.gateway.primitive.LinkBlocks;
 import pl.aiwcorpo.mcp.gateway.ratelimit.EndpointAuditThrottle;
 import pl.aiwcorpo.mcp.gateway.ratelimit.RateLimitAuditThrottle;
@@ -571,9 +572,11 @@ public class McpGatewayService {
         CallOrder.Verdict verdict = CallOrder.decide(mayCall, throughEndpoint(ctx, server, tool),
                 () -> killSwitches.status(server.serverId(), tool.name()),
                 () -> server.enabled() && !tool.disabled(),
+                () -> !ctx.user().isAgent() || (ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())
+                        && (!server.credential().required() || credentials.brokerAcceptsNewClaims())),
                 () -> readDefinitions(ctx, server, tool, state),
                 () -> state.definition == null || state.definition == Verdict.INTACT,
-                // An agent has no authenticator to confirm with (CC-261), and until pty is emitted it must not reach the broker at all.
+                // An agent has no authenticator to confirm with (CC-261).
                 () -> AgentCeilingAuthorizer.eligible(ctx.user(), server, tool),
                 () -> resolveCredential(ctx, server, tool, state));
         if (!verdict.passes()) {

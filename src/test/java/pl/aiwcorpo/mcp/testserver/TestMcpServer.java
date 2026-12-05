@@ -588,6 +588,9 @@ public final class TestMcpServer implements AutoCloseable {
             entry.put("definitionHash", pl.aiwcorpo.mcp.manifest.DefinitionHash.compute(JSON.writeValueAsString(definition),
                     JSON.writeValueAsString(entry), system, JSON.writeValueAsString(credential)));
         }
+        if (contractsVersion != null) {
+            manifest.put("contractsVersion", contractsVersion);
+        }
         if (servesPrimitives) {
             addPrimitives(manifest, system, namespace, credential);
         }
@@ -618,9 +621,6 @@ public final class TestMcpServer implements AutoCloseable {
 
     /** The entries CC-258 adds to a manifest, each with the hash of its kind. */
     private void addPrimitives(ObjectNode manifest, String system, String namespace, ObjectNode credential) {
-        if (contractsVersion != null) {
-            manifest.put("contractsVersion", contractsVersion);
-        }
         String credentialJson = JSON.writeValueAsString(credential);
         ObjectNode runbook = manifest.putArray("resources").addObject();
         runbook.put("name", "runbook");
