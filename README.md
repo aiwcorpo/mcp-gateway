@@ -89,6 +89,13 @@ and `If-Match`). The operator sets the bounds and the starting values; an instal
 | `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` | `false` in `enterprise`, `true` in `cloud` | Whether an administrator may switch on the automatic acceptance of a change that only touches `title` or `description`. |
 | `MCP_ADMIN_MFA_OFF` | `false` | Development only: every token counts as a fresh MFA. The gateway does not start with `true` outside dev mode (the `devstack` profile and `allow-test-keys`). |
 
+A settings row that cannot be read or is not a valid document stops the gateway at start (it fails closed); once running, an unreadable document
+means the strictest values: a window of 300 s, every approval needing a fresh MFA, no automatic acceptance. The list of the registry
+(`GET /admin/v1/registry/servers`) and `GET /admin/v1/always-confirm` answer `503 upstream_unavailable` when the always-confirm marks cannot be read, and a
+call that asks whether a tool is marked counts every tool as marked until the marks can be read. The gateway approves at most 10 changes of text per
+server in a minute by itself; the rest waits for an administrator, and the first one refused in a minute is audited as `admin_change` with reason
+`description_change_auto_approve_limited`.
+
 A stored value outside the bounds that apply now is read as the nearest value inside them, and at start the gateway writes that value back and audits it
 (`security_settings_clamped`), so it does not return when the operator widens the bounds.
 

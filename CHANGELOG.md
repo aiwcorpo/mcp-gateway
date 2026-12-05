@@ -18,7 +18,8 @@ integration builds tag the image `m6-<short sha>`.
 - With `autoAcceptDescriptionChanges` on, a pending tool, resource, resource template or prompt whose only difference from the approved definition is
   `title` or `description` is approved by the gateway (audit `description_change_auto_approved`, `definitionHashBefore` and `definitionHash`, no actor). Off by
   default. Tool descriptions are read by the model, so this accepts a text nobody has read: check it before switching it on. It never applies to a first
-  approval, to any other changed member, to a rising risk or hint, to hidden characters, while policies wait, or while `requireMfaForAllApprovals` is on.
+  approval, to any other changed member, to a rising risk or hint, to hidden characters, while policies wait or are presented changed together with the text,
+  or while `requireMfaForAllApprovals` is on. At most 10 such approvals per server per minute; the rest waits for an administrator.
 - A tool whose approved risk is `UPDATE` or `DESTRUCTIVE` can be marked to always need a confirmation code: `PUT` and `DELETE
   /admin/v1/registry/servers/{serverId}/tools/{tool}/always-confirm`, `GET /admin/v1/always-confirm`, `alwaysConfirm` in the registry list. Removing the
   mark needs a fresh MFA. The marks are stored (migration `V21`); a code is not yet asked for because of a mark until the confirmation rule reads

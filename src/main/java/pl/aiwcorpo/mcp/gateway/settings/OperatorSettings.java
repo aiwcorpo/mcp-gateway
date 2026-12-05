@@ -70,6 +70,15 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
         return new SecuritySettings(SecuritySettingsRules.MFA_MAX_AGE_MIN, floor, defaultLevel, userChoice, false, false);
     }
 
+    /**
+     * Dev mode has two consents, the {@code devstack} profile as the only active profile and {@code allow-test-keys}; either one alone is production.
+     * The acknowledgements of the profile itself are checked at start by the devstack guard.
+     */
+    public static OperatorSettings fromEnvironment(org.springframework.core.env.Environment environment, boolean allowTestKeys) {
+        boolean devMode = pl.aiwcorpo.mcp.gateway.config.DevstackGuard.devstackActive(environment) && allowTestKeys;
+        return read(environment::getProperty, devMode);
+    }
+
     /** The lowest bounds of an installation that sets nothing; the bounds tests and the fail-closed answer of the store use it. */
     public static OperatorSettings of(Profile profile) {
         return new OperatorSettings(profile, profile.floor, profile.defaultLevel, profile.userChoice, null, false, profile.autoAcceptAllowed);

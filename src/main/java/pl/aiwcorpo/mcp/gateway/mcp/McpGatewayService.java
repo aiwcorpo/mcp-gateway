@@ -429,10 +429,11 @@ public class McpGatewayService {
                 }
             }
             McpServer current = registry.find(server.serverId()).orElse(server);
-            Map<String, Verdict> observed = registryService.observe(current, live, upstream.serverVersion(server.serverId()));
+            // The policies are looked at first: a text change that arrives with other policies must not be approved by the gateway.
+            RegistryService.PoliciesVerdict onPolicies = registryService.observePolicies(current);
+            Map<String, Verdict> observed = registryService.observe(current, live, upstream.serverVersion(server.serverId()), onPolicies);
             // The policies a server evaluates with are part of what was approved: a server that presents others is blocked as a whole.
             Map<String, Verdict> verdicts = observed;
-            RegistryService.PoliciesVerdict onPolicies = registryService.observePolicies(current);
             if (onPolicies == RegistryService.PoliciesVerdict.CHANGED || onPolicies == RegistryService.PoliciesVerdict.UNVERIFIED) {
                 verdicts = new LinkedHashMap<>();
                 for (String name : current.tools().keySet()) {

@@ -4,7 +4,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,14 +32,27 @@ public class AlwaysConfirmMarks {
     private record Snapshot(Set<String> keys, long readAtNanos) {
     }
 
+    private final Supplier<Set<String>> reader;
     private final JdbcClient jdbc;
     private final long ttlNanos;
     private final LongSupplier nanoTime;
     private volatile Snapshot snapshot;
     private volatile long failedAtNanos;
     private volatile boolean failed;
+    /** Moves whenever this instance sets or lifts a mark; a copy read before it moved is not kept. */
+    private final AtomicLong generation = new AtomicLong();
 
     public AlwaysConfirmMarks(JdbcClient jdbc, Duration ttl, LongSupplier nanoTime) {
+        this(jdbc, ttl, nanoTime, null);
+    }
+
+    /** @param reader reads every key of the marks; null reads them from the database (a seam for tests of the race with a write) */
+    AlwaysConfirmMarks(JdbcClient jdbc, Duration ttl, LongSupplier nanoTime, Supplier<Set<String>> reader) {
+        this.reader = reader != null ? reader : () -> {
+            Set<String> keys = new java.util.HashSet<>();
+            jdbc.sql("SELECT server_id, tool FROM always_confirm_marks").query((rs, row) -> keys.add(key(rs.getString(1), rs.getString(2)))).list();
+            return keys;
+        };
         this.jdbc = jdbc;
         this.ttlNanos = ttl.toNanos();
         this.nanoTime = nanoTime;
@@ -65,15 +80,21 @@ public class AlwaysConfirmMarks {
     public boolean put(String serverId, String tool, String setBy) {
         boolean set = jdbc.sql("INSERT INTO always_confirm_marks (server_id, tool, set_by) VALUES (?, ?, ?) ON CONFLICT (server_id, tool) DO NOTHING")
                 .params(serverId, tool, setBy).update() == 1;
-        snapshot = null;
+        invalidate();
         return set;
     }
 
     /** @return true when a mark was set and is gone now */
     public boolean delete(String serverId, String tool) {
         boolean removed = jdbc.sql("DELETE FROM always_confirm_marks WHERE server_id = ? AND tool = ?").params(serverId, tool).update() == 1;
-        snapshot = null;
+        invalidate();
         return removed;
+    }
+
+    /** Forgets the copy, and makes a read that is running now drop its result: it may have started before the write. */
+    void invalidate() {
+        generation.incrementAndGet();
+        snapshot = null;
     }
 
     private Snapshot fresh() {
@@ -86,10 +107,11 @@ public class AlwaysConfirmMarks {
             return null;
         }
         try {
-            Set<String> keys = new java.util.HashSet<>();
-            jdbc.sql("SELECT server_id, tool FROM always_confirm_marks").query((rs, row) -> keys.add(key(rs.getString(1), rs.getString(2)))).list();
-            Snapshot read = new Snapshot(Set.copyOf(keys), now);
-            snapshot = read;
+            long before = generation.get();
+            Snapshot read = new Snapshot(Set.copyOf(reader.get()), now);
+            if (generation.get() == before) {
+                snapshot = read;
+            }
             failed = false;
             return read;
         } catch (RuntimeException e) {

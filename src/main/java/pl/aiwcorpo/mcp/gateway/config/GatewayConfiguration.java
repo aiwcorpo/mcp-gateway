@@ -916,8 +916,7 @@ public class GatewayConfiguration {
     /** The bounds the operator fixed; a value the gateway cannot accept stops the start. The freshness check may be off only in dev mode (both consents). */
     @Bean
     OperatorSettings operatorSettings(GatewayProperties properties, org.springframework.core.env.Environment environment) {
-        boolean devMode = DevstackGuard.devstackActive(environment) && properties.internalJwt().allowTestKeys();
-        return OperatorSettings.read(environment::getProperty, devMode);
+        return OperatorSettings.fromEnvironment(environment, properties.internalJwt().allowTestKeys());
     }
 
     @Bean

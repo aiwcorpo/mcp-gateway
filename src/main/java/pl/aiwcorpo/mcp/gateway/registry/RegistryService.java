@@ -204,6 +204,43 @@ public final class RegistryService {
         this.settings = source;
     }
 
+    /** At most this many automatic approvals per server in {@link #AUTO_APPROVAL_WINDOW}: a server that changes its text on every read waits for a person. */
+    static final int MAX_AUTO_APPROVALS_PER_WINDOW = 10;
+    static final java.time.Duration AUTO_APPROVAL_WINDOW = java.time.Duration.ofMinutes(1);
+    private final Map<String, java.util.ArrayDeque<java.time.Instant>> autoApprovals = new ConcurrentHashMap<>();
+    private final Map<String, java.time.Instant> autoApprovalLimitReported = new ConcurrentHashMap<>();
+
+    /**
+     * Counts one automatic approval of the server, or refuses it when the window is full; the definition then stays pending. The first refusal of a
+     * window is audited (reason {@code description_change_auto_approve_limited}, outcome denied), the rest only stays pending.
+     */
+    private boolean allowAutoApproval(String serverId) {
+        java.time.Instant now = clock.instant();
+        java.util.ArrayDeque<java.time.Instant> times = autoApprovals.computeIfAbsent(serverId, id -> new java.util.ArrayDeque<>());
+        boolean report = false;
+        boolean allowed;
+        synchronized (times) {
+            while (!times.isEmpty() && times.peekFirst().isBefore(now.minus(AUTO_APPROVAL_WINDOW))) {
+                times.pollFirst();
+            }
+            allowed = times.size() < MAX_AUTO_APPROVALS_PER_WINDOW;
+            if (allowed) {
+                times.addLast(now);
+            } else {
+                java.time.Instant reported = autoApprovalLimitReported.get(serverId);
+                if (reported == null || reported.isBefore(now.minus(AUTO_APPROVAL_WINDOW))) {
+                    autoApprovalLimitReported.put(serverId, now);
+                    report = true;
+                }
+            }
+        }
+        if (report) {
+            audit.emit(AuditEvent.of("admin_change", UuidV7.next(), componentId).server(serverId).reason("description_change_auto_approve_limited")
+                    .outcome("denied"));
+        }
+        return allowed;
+    }
+
     private boolean autoAccepting() {
         SecuritySettingsService.Effective effective = settings.get();
         return effective != null && effective.autoAcceptsDescriptionChanges();
@@ -329,8 +366,8 @@ public final class RegistryService {
         }
         boolean policiesPending = policyPlan != null && policyPlan.next() != null ? policyPlan.next().pending() : tx.policies().pending();
         List<AutoApproval> auto = new java.util.ArrayList<>();
-        RegistryPlanner.Plan plan = autoAcceptTools(planned, manifest.path("system").asString(), foreign, policiesPending, auto);
-        RegistryPlanner.EntryPlan entryPlan = autoAcceptEntries(plannedEntries, existingEntries, manifest.path("system").asString(),
+        RegistryPlanner.Plan plan = autoAcceptTools(planned, serverId, manifest.path("system").asString(), foreign, policiesPending, auto);
+        RegistryPlanner.EntryPlan entryPlan = autoAcceptEntries(plannedEntries, serverId, manifest.path("system").asString(),
                 validator.credentialJson(manifest), policiesPending, auto);
         if (tx.server().map(RegistryStore.StoredServer::manifest).filter(manifest::equals).isEmpty()) {
             tx.saveServer(manifest, adapter ? "adapter" : "manifest");
@@ -363,7 +400,7 @@ public final class RegistryService {
      * With the setting on, a tool this pull just made pending whose only difference from the approved one is its text is approved at once
      * (the rule is {@link DescriptionAutoAccept}); it is then no longer a submitted definition. Any other tool stays pending.
      */
-    private RegistryPlanner.Plan autoAcceptTools(RegistryPlanner.Plan plan, String system, boolean foreign, boolean policiesPending, List<AutoApproval> auto) {
+    private RegistryPlanner.Plan autoAcceptTools(RegistryPlanner.Plan plan, String serverId, String system, boolean foreign, boolean policiesPending, List<AutoApproval> auto) {
         if (plan.changes().isEmpty() || !autoAccepting()) {
             return plan;
         }
@@ -375,7 +412,7 @@ public final class RegistryService {
                     || !change.hash().equals(tool.pending().hash())) {
                 continue;
             }
-            if (DescriptionAutoAccept.tool(system, tool.approved(), tool.pending(), foreign, policiesPending).isPresent()) {
+            if (DescriptionAutoAccept.tool(system, tool.approved(), tool.pending(), foreign, policiesPending).isPresent() && allowAutoApproval(serverId)) {
                 tools.put(tool.name(), approvedAsBefore(tool));
                 changes.remove(change);
                 auto.add(new AutoApproval(null, tool.name(), tool.approved().hash(), tool.pending().hash()));
@@ -400,8 +437,7 @@ public final class RegistryService {
     }
 
     /** The same for the resources, templates and prompts of a manifest. */
-    private RegistryPlanner.EntryPlan autoAcceptEntries(RegistryPlanner.EntryPlan plan, Map<PrimitiveKind, Map<String, RegisteredEntry>> existing,
-                                                        String system, String credentialJson, boolean policiesPending, List<AutoApproval> auto) {
+    private RegistryPlanner.EntryPlan autoAcceptEntries(RegistryPlanner.EntryPlan plan, String serverId, String system, String credentialJson, boolean policiesPending, List<AutoApproval> auto) {
         if (plan.changes().isEmpty() || !autoAccepting()) {
             return plan;
         }
@@ -417,7 +453,8 @@ public final class RegistryService {
             if (entry == null || entry.pending() == null || entry.approved() == null || !change.hash().equals(entry.pending().hash())) {
                 continue;
             }
-            if (DescriptionAutoAccept.entry(change.kind(), system, credentialJson, entry.approved(), entry.pending(), policiesPending).isPresent()) {
+            if (DescriptionAutoAccept.entry(change.kind(), system, credentialJson, entry.approved(), entry.pending(), policiesPending).isPresent()
+                    && allowAutoApproval(serverId)) {
                 RegisteredEntry.Pending pending = entry.pending();
                 entries.get(change.kind()).put(change.name(), new RegisteredEntry(change.kind(), change.name(),
                         new RegisteredEntry.Approved(pending.entry(), pending.hash(), pending.version()), null));
@@ -829,6 +866,15 @@ public final class RegistryService {
      * A failure of the store does not change a verdict: the tool stays blocked.
      */
     public Map<String, Verdict> observe(McpServer server, Map<String, JsonNode> live, String serverVersion) {
+        return observe(server, live, serverVersion, null);
+    }
+
+    /**
+     * @param onPolicies what {@link #observePolicies} found for the same presentation, or null when it was not asked: only a server whose policies
+     *                   are intact (or a server behind an adapter, which has none) gets a text-only change approved by the gateway, so a description
+     *                   presented together with other policies stays pending
+     */
+    public Map<String, Verdict> observe(McpServer server, Map<String, JsonNode> live, String serverVersion, PoliciesVerdict onPolicies) {
         Map<String, Verdict> verdicts = new LinkedHashMap<>();
         Map<String, String> changedHashes = new LinkedHashMap<>();
         for (ToolDefinition tool : server.tools().values()) {
@@ -844,7 +890,7 @@ public final class RegistryService {
         }
         if (needsRecording(server, verdicts, changedHashes)) {
             try {
-                recordServerEntries(server, live, serverVersion, verdicts, changedHashes);
+                recordServerEntries(server, live, serverVersion, verdicts, changedHashes, onPolicies);
             } catch (DataAccessException e) {
                 log.warn("{}: the definitions the server presented could not be recorded: {}", server.serverId(), e.getClass().getName());
             }
@@ -1008,16 +1054,17 @@ public final class RegistryService {
     }
 
     private void recordServerEntries(McpServer server, Map<String, JsonNode> live, String serverVersion, Map<String, Verdict> verdicts,
-                                     Map<String, String> changedHashes) {
+                                     Map<String, String> changedHashes, PoliciesVerdict onPolicies) {
         boolean[] touched = {false};
         String presented = presentedSource(server);
-        boolean accepting = autoAccepting();
         List<AutoApproval> auto = new java.util.ArrayList<>();
         store.locked(server.serverId(), tx -> {
             if (tx.config().isEmpty()) {
                 return null;
             }
             boolean policiesPending = tx.policies().pending();
+            boolean policiesIntact = onPolicies == PoliciesVerdict.INTACT || server.adapter() && onPolicies == PoliciesVerdict.UNKNOWN;
+            boolean accepting = policiesIntact && autoAccepting();
             Map<String, RegisteredTool> tools = tx.tools();
             verdicts.forEach((name, verdict) -> {
                 RegisteredTool tool = tools.get(name);
@@ -1054,7 +1101,7 @@ public final class RegistryService {
                     RegisteredTool waiting = tool.withPending(new RegisteredTool.Pending(full, changedHashes.get(name), version, "changed", presented,
                             tool.approved().credentialJson()));
                     if (accepting && DescriptionAutoAccept.tool(server.system(), waiting.approved(), waiting.pending(), server.foreign(), policiesPending)
-                            .isPresent()) {
+                            .isPresent() && allowAutoApproval(server.serverId())) {
                         tx.saveTool(approvedAsBefore(waiting));
                         auto.add(new AutoApproval(null, name, waiting.approved().hash(), waiting.pending().hash()));
                     } else {
