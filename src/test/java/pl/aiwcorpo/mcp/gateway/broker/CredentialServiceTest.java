@@ -75,6 +75,20 @@ class CredentialServiceTest {
         verify(broker, times(0)).resolve(any(), any(), anyList(), any(), any(), any(), any());
     }
 
+    @Test
+    void aCredentialCachedForAPersonIsNotServedToAnAgentWithTheSameSub() {
+        grant("user-secret");
+        GatewayUser agent = new GatewayUser("sub-1", "alice", "claude-code", List.of(), "raw-idp-token",
+                new GatewayUser.Agent("claude-code", "owner-1"));
+        service.resolve(user, "jira", secretPolicy, "get_issue", "rid-1");
+        service.resolve(agent, "jira", secretPolicy, "get_issue", "rid-2");
+        service.resolve(agent, "jira", secretPolicy, "get_issue", "rid-3");
+        verify(broker).resolve(eq(user), eq("jira"), anyList(), isNull(), eq("get_issue"), isNull(), eq("rid-1"));
+        verify(broker).resolve(eq(agent), eq("jira"), anyList(), isNull(), eq("get_issue"), isNull(), eq("rid-2"));
+        verify(broker, times(2)).resolve(any(), eq("jira"), anyList(), isNull(), eq("get_issue"), isNull(), anyString());
+        assertThat(cache.size()).isEqualTo(2);
+    }
+
     private void grant(String type) {
         when(broker.resolve(any(), any(), anyList(), any(), any(), any(), any())).thenReturn(
                 new Resolution.Granted(new Credential("Bearer", "pat", type, null, 60), false));

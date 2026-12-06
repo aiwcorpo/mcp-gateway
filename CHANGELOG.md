@@ -39,6 +39,8 @@ integration builds tag the image `m6-<short sha>`.
   `contracts_version_unsupported`, decision deny. An agent's `tools/list` leaves out such a server. A tool or resource template that needs a credential
   is no longer refused to an agent by the gateway; the broker decides. Its `403 principal_not_eligible`, and a `409 credential_required`, reach the
   agent as `access_denied` (`principal_not_eligible` in the audit), never as a link to the portal. A tool that needs a confirmation stays refused.
+  The credential cache keeps what the broker gave an agent apart from what it gave a person with the same `sub`, so a cached credential
+  never skips the broker's judgement of the agent.
 - Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
   connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
   and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change
@@ -74,8 +76,8 @@ integration builds tag the image `m6-<short sha>`.
 
 - Built on `mcp-contracts` 8.0.0 (a major release). Step 2 of the 8.0.0 rollout (CC-260) was the reading, storing and approval of the new
   manifest entries; this release also serves them: `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and
-  `prompts/get` on `/mcp` and `/s/<serverId>/mcp` (items below). The claims `pty`, `act` and the agent fields of the data pushed to servers are
-  still not emitted. Before upgrading, read the items below.
+  `prompts/get` on `/mcp` and `/s/<serverId>/mcp` (items below). The claim `pty` and `allowedAgentClients` in the data pushed to servers
+  are emitted (items above); `act` is not. Before upgrading, read the items below.
 - Flyway migration `V17__registry_primitives.sql` adds the tables `registry_primitives` and `kill_switches_primitive` (both removed with the
   row of their server) and the column `registry_servers.contracts_version`. It only adds; it approves and hides nothing, and it needs no
   downtime. An instance of 2.1.x that runs next to a new one ignores the new tables, but it does more than refuse a new manifest: the
@@ -124,7 +126,8 @@ integration builds tag the image `m6-<short sha>`.
   a static resource is a document of the catalogue and never calls the broker. The server must return exactly one item of `contents` with the
   requested `uri` and a `text`; a `blob` (`blob_not_supported`), another shape (`result_invalid`), an `input_required` result and more than
   `MCP_RESOURCE_MAX_BYTES` (1 MiB, `result_too_large`) are refused. The content is passed on as the server gave it. Agents read resources the
-  same way (`maxRisk` does not limit reading) but not a template with `credential.required`, whatever the credential type (service account and token exchange too, as for tools until the principal type is emitted); that read is refused as `Resource not found` with the audit reason `principal_not_eligible`.
+  same way (`maxRisk` does not limit reading); for a template with `credential.required` the broker judges the agent by `pty`, and its refusal
+  is `Resource not found` with the audit reason `principal_not_eligible`.
 - The claim `resource` (CC-260). `resources/read` goes to a server with `resource` equal to `params.uri` in its token, and to the broker's
   `resolve` for a template that needs a credential, and only when the receiver is known to take it: the `contractsVersion` of the approved
   manifest of the server is at least 8.0.0, and for the broker `MCP_BROKER_CONTRACTS_VERSION` (empty by default) says it is. Otherwise
@@ -180,14 +183,11 @@ integration builds tag the image `m6-<short sha>`.
   account, preferably authenticated with `private_key_jwt`; the audience `mcp-gateway`; a mapper that adds the claim `principal_type` with
   the value `agent`; an access token lifespan of at most 300 s; the service account in the groups the agent needs. Then register the client
   here with the `sub` of its service account (not its `preferred_username`).
-- Until the principal type is emitted, an agent gets no tool that needs a credential from the broker: such a `tools/call` is `access_denied`
-  with the reason `principal_not_eligible`, before the broker is asked (the broker would take the agent for a person, so its rule for
-  agents cannot apply yet). Tools of a server that needs no credential still work. Never add the `azp` of an agent to
+- A tool that needs a credential is judged by the broker, which gets `pty: agent` (item above); with `MCP_BROKER_CONTRACTS_VERSION` empty the
+  gateway sends nothing and the call is `upstream_unavailable` with the reason `contracts_version_unsupported`. Never add the `azp` of an agent to
   `MCP_ALLOWED_CLIENTS`: the registry is the only list for agents, and an agent that also appeared there would be a person's client for the
   servers. One service account belongs to one agent (a second entry for it is `409 agent_exists`).
-- Not done yet, by design: the gateway sends no `pty` or `act` claim to servers or to the broker, and does not push
-  `allowedAgentClients` to servers. A server that follows 8.0.0 accepts an `azp` without `pty` only from `allowedClients`, so its answer to a
-  call from an agent is a refusal until the release that emits. Register no agent before that release.
+- Not done yet, by design: the gateway sends no `act` claim (delegation).
 
 - OpenTelemetry tracing, off by default. Set `MCP_OTLP_ENDPOINT` (the OTLP/HTTP traces URL of a collector, with the path) and restart to
   export spans. A request on the public port always starts a new trace that the gateway's sampler decides about; the client's

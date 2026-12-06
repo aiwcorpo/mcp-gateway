@@ -50,7 +50,7 @@ public class CredentialService {
     public Resolution resolve(GatewayUser user, String system, CredentialPolicy policy, String tool, String resource, String requestId,
                               boolean keepInCache) {
         List<String> scopes = policy.scopes().stream().sorted().toList();
-        CredentialCache.Key key = new CredentialCache.Key(user.sub(), system, scopes);
+        CredentialCache.Key key = new CredentialCache.Key(user.sub(), system, scopes, user.isAgent());
         boolean cacheUsable = invalidationsLive.getAsBoolean();
         long generation = cache.generation();
         if (cacheUsable) {
