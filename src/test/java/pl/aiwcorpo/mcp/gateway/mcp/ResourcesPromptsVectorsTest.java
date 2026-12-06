@@ -229,7 +229,8 @@ class ResourcesPromptsVectorsTest {
                     () -> state.path("definitionMatches").asBoolean(true),
                     () -> input.path("serverAvailable").asBoolean(true),
                     () -> true,
-                    () -> true,
+                    // The gateway no longer judges an agent itself; the broker's 403 principal_not_eligible ends at the same step and bytes.
+                    () -> !template || !"principal_not_eligible".equals(credential.path("brokerRefusal").asString(null)),
                     () -> !template || !credential.path("required").asBoolean(false) || credential.path("connected").asBoolean(false));
         }
         if (verdict.passes()) {
