@@ -186,6 +186,8 @@ class ForeignServerApiTest extends GatewayTestBase {
     @Test
     void anAddThatExistsIsAConflictAndTheFirstOneIsUntouched() throws Exception {
         String etag = added();
+        String storedConfig = env.connector.seen().stream().filter(seen -> "POST".equals(seen.method()))
+                .reduce((first, second) -> second).orElseThrow().body();
         env.connector.seen().clear();
 
         HttpResponse<String> again = add(addBody(""));
@@ -193,7 +195,16 @@ class ForeignServerApiTest extends GatewayTestBase {
         assertThat(again.statusCode()).isEqualTo(409);
         assertThat(JSON.readTree(again.body()).path("error").asString()).isEqualTo("server_exists");
         assertThat(etag(adminCall("GET", WIKI, null))).isEqualTo(etag);
-        assertThat(env.connector.seen()).isEmpty();
+        // The loop of the checks may push the stored row again and read its manifest at any moment after the first add; only a call
+        // that differs from those (another config, or a DELETE of the undo) would come from the refused add.
+        assertThat(env.connector.seen()).allSatisfy(seen -> {
+            if ("GET".equals(seen.method())) {
+                assertThat(seen.path()).endsWith("/.well-known/mcp-manifest");
+            } else {
+                assertThat(seen.method()).isEqualTo("POST");
+                assertThat(seen.body()).isEqualTo(storedConfig);
+            }
+        });
     }
 
     @Test
