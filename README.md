@@ -85,8 +85,8 @@ and `If-Match`). The operator sets the bounds and the starting values; an instal
 | --- | --- | --- |
 | `MCP_DEPLOYMENT_PROFILE` | `enterprise` | `enterprise` or `cloud`; any other value stops the start. In `cloud` the administrator of the account moves inside the whole range. |
 | `MCP_ADMIN_MFA_MAX_AGE_CAP` | `300` in `enterprise`, `900` in `cloud` | Upper bound of the window of the fresh MFA, an integer from 300 to 900. Anything else stops the start. |
-| `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`, `MCP_CONFIRMATION_USER_CHOICE` | profile | Starting values of the confirmation policy; the floor is also the lowest floor an administrator can write. |
-| `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` | `false` in `enterprise`, `true` in `cloud` | Whether an administrator may switch on the automatic acceptance of a change that only touches `title` or `description`. |
+| `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`, `MCP_CONFIRMATION_USER_CHOICE` | profile | Starting values of the confirmation policy. They bound the administrator only when set explicitly: a set `MCP_CONFIRMATION_FLOOR` is the lowest floor an administrator can write (without it the minimum is the profile minimum, `none` in `enterprise`), and `MCP_CONFIRMATION_USER_CHOICE=false` forbids switching the user choice on. |
+| `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` | not set (allowed) | `false` forbids the administrator to switch on the automatic acceptance of a change that only touches `title` or `description`. It never changes the starting value, which is off. |
 | `MCP_ADMIN_MFA_OFF` | `false` | Development only: every token counts as a fresh MFA. The gateway does not start with `true` outside dev mode (the `devstack` profile and `allow-test-keys`). |
 
 A settings row that cannot be read or is not a valid document stops the gateway at start (it fails closed); once running, an unreadable document

@@ -36,7 +36,44 @@ class OperatorSettingsTest {
         assertThat(operator.profile()).isEqualTo(Profile.ENTERPRISE);
         assertThat(operator.initial()).isEqualTo(new SecuritySettings(300, Level.WRITES, Level.WRITES, false, false, false));
         assertThat(operator.adminMfaOff()).isFalse();
-        assertThat(operator.autoAcceptAllowed()).isFalse();
+    }
+
+    @Test
+    void anInstallationThatSetsNothingLeavesTheLoosheningsToTheAdministrator() {
+        SecuritySettingsRules.Bounds bounds = SecuritySettingsRules.bounds(read(false));
+
+        assertThat(bounds.confirmationFloorMinimum()).isEqualTo(Level.NONE);
+        assertThat(bounds.confirmationUserChoiceAllowed()).isTrue();
+        assertThat(bounds.autoAcceptDescriptionChangesAllowed()).isTrue();
+        assertThat(bounds.adminMfaMaxAgeMax()).as("the window stays closed until the operator sets a cap").isEqualTo(300);
+    }
+
+    @Test
+    void aVariableSetToFalseForbidsWhatTheAdministratorWouldOpen() {
+        SecuritySettingsRules.Bounds bounds = SecuritySettingsRules.bounds(
+                read(false, "MCP_CONFIRMATION_USER_CHOICE", "false", "MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED", "false"));
+
+        assertThat(bounds.confirmationUserChoiceAllowed()).isFalse();
+        assertThat(bounds.autoAcceptDescriptionChangesAllowed()).isFalse();
+    }
+
+    @Test
+    void aVariableSetToTrueOpensNothingMoreThanTheAdministratorAlreadyCan() {
+        OperatorSettings operator = read(false, "MCP_CONFIRMATION_USER_CHOICE", "true", "MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED", "true");
+        SecuritySettingsRules.Bounds bounds = SecuritySettingsRules.bounds(operator);
+
+        assertThat(bounds.confirmationUserChoiceAllowed()).isTrue();
+        assertThat(bounds.autoAcceptDescriptionChangesAllowed()).isTrue();
+        assertThat(operator.initial().confirmationUserChoice()).as("the variable is still the initial value of the choice").isTrue();
+        assertThat(operator.initial().autoAcceptDescriptionChanges()).as("the automatic acceptance always starts off").isFalse();
+    }
+
+    @Test
+    void anExplicitFloorIsAHardMinimumAndAlsoTheInitialFloor() {
+        OperatorSettings operator = read(false, "MCP_CONFIRMATION_FLOOR", "destructive", "MCP_CONFIRMATION_DEFAULT", "destructive");
+
+        assertThat(SecuritySettingsRules.bounds(operator).confirmationFloorMinimum()).isEqualTo(Level.DESTRUCTIVE);
+        assertThat(operator.initial().confirmationFloor()).isEqualTo(Level.DESTRUCTIVE);
     }
 
     @Test
@@ -45,6 +82,7 @@ class OperatorSettingsTest {
 
         assertThat(operator.initial()).isEqualTo(new SecuritySettings(300, Level.DESTRUCTIVE, Level.DESTRUCTIVE, true, false, false));
         assertThat(operator.autoAcceptAllowed()).isTrue();
+        assertThat(SecuritySettingsRules.bounds(operator).confirmationFloorMinimum()).isEqualTo(Level.DESTRUCTIVE);
     }
 
     @Test

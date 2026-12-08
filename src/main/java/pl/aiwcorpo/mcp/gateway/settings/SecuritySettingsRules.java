@@ -31,7 +31,7 @@ public final class SecuritySettingsRules {
     public static Bounds bounds(OperatorSettings operator) {
         int cap = operator.adminMfaMaxAgeCap() != null ? operator.adminMfaMaxAgeCap()
                 : operator.profile() == OperatorSettings.Profile.CLOUD ? MFA_MAX_AGE_LIMIT : MFA_MAX_AGE_MIN;
-        return new Bounds(MFA_MAX_AGE_MIN, cap, Level.max(operator.minimumFloor(), operator.floor()), operator.userChoice(), operator.autoAcceptAllowed());
+        return new Bounds(MFA_MAX_AGE_MIN, cap, operator.minimumFloor(), operator.userChoiceAllowed(), operator.autoAcceptAllowed());
     }
 
     /**

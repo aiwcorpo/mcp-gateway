@@ -24,7 +24,7 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * The security settings through the real gateway of the profile enterprise, the profile of an installation that sets nothing: the document, its bounds,
  * the preconditions, the order of the checks, the step-up, the audit, and the effect of requireMfaForAllApprovals on the approvals of the registry.
- * Nothing in this profile can be loosened, which is the point of the profile.
+ * The window stays closed until the operator sets a cap; the administrator opens the user choice, the automatic acceptance and the floor with a fresh MFA.
  */
 class SecuritySettingsApiTest extends GatewayTestBase {
 
@@ -80,8 +80,8 @@ class SecuritySettingsApiTest extends GatewayTestBase {
         assertThat(JSON.readTree(response.body())).isEqualTo(JSON.readTree("""
                 {"adminMfaMaxAge":300,"confirmationFloor":"writes","confirmationDefault":"writes","confirmationUserChoice":false,
                  "requireMfaForAllApprovals":false,"autoAcceptDescriptionChanges":false,
-                 "bounds":{"adminMfaMaxAge":{"min":300,"max":300},"confirmationFloorMinimum":"writes",
-                           "confirmationUserChoiceAllowed":false,"autoAcceptDescriptionChangesAllowed":false}}"""));
+                 "bounds":{"adminMfaMaxAge":{"min":300,"max":300},"confirmationFloorMinimum":"none",
+                           "confirmationUserChoiceAllowed":true,"autoAcceptDescriptionChangesAllowed":true}}"""));
         assertThat(etag(response)).matches("^\"[A-Za-z0-9_-]{22}\"$");
     }
 
@@ -131,25 +131,35 @@ class SecuritySettingsApiTest extends GatewayTestBase {
         assertThat(tooWide.statusCode()).as(tooWide.body()).isEqualTo(422);
         assertThat(JSON.readTree(tooWide.body())).isEqualTo(JSON.readTree("{\"error\":\"admin_mfa_max_age_out_of_range\",\"min\":300,\"max\":300}"));
 
-        ObjectNode floor = document(false);
-        floor.put("confirmationFloor", "none");
-        floor.put("confirmationDefault", "none");
-        HttpResponse<String> lowFloor = put(token, floor, etag);
-        assertThat(lowFloor.statusCode()).isEqualTo(422);
-        assertThat(JSON.readTree(lowFloor.body())).isEqualTo(JSON.readTree("{\"error\":\"confirmation_floor_below_minimum\",\"minimum\":\"writes\"}"));
-
-        ObjectNode choice = document(false);
-        choice.put("confirmationUserChoice", true);
-        assertThat(error(put(token, choice, etag))).isEqualTo("confirmation_user_choice_not_allowed");
-
-        ObjectNode accept = document(false);
-        accept.put("autoAcceptDescriptionChanges", true);
-        assertThat(error(put(token, accept, etag))).isEqualTo("auto_accept_not_allowed");
-
         ObjectNode byDefault = document(false);
         byDefault.put("confirmationFloor", "writes");
         byDefault.put("confirmationDefault", "destructive");
         assertThat(error(put(token, byDefault, etag))).isEqualTo("confirmation_default_below_floor");
+    }
+
+    @Test
+    void theAdministratorOpensTheUserChoiceTheAutomaticAcceptanceAndTheFloorWithNoOperatorVariable() throws Exception {
+        String etag = etag(call(fresh(), "GET", PATH, null, Map.of()));
+        ObjectNode opened = document(false);
+        opened.put("confirmationFloor", "none");
+        opened.put("confirmationDefault", "none");
+        opened.put("confirmationUserChoice", true);
+        opened.put("autoAcceptDescriptionChanges", true);
+
+        HttpResponse<String> withoutMfa = put(stale(), opened, etag);
+        assertThat(withoutMfa.statusCode()).as(withoutMfa.body()).isEqualTo(401);
+        assertThat(error(withoutMfa)).isEqualTo("step_up_required");
+
+        HttpResponse<String> stored = put(fresh(), opened, etag);
+        assertThat(stored.statusCode()).as(stored.body()).isEqualTo(200);
+        JsonNode view = JSON.readTree(call(fresh(), "GET", PATH, null, Map.of()).body());
+        assertThat(view.path("confirmationFloor").asString()).isEqualTo("none");
+        assertThat(view.path("confirmationDefault").asString()).isEqualTo("none");
+        assertThat(view.path("confirmationUserChoice").asBoolean()).isTrue();
+        assertThat(view.path("autoAcceptDescriptionChanges").asBoolean()).isTrue();
+
+        ObjectNode tightened = document(false);
+        assertThat(put(stale(), tightened, etag(stored)).statusCode()).as("closing them again needs no fresh MFA").isEqualTo(200);
     }
 
     @Test

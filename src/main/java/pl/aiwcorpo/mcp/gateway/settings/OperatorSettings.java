@@ -6,8 +6,13 @@ import java.util.function.Function;
 import pl.aiwcorpo.mcp.gateway.settings.SecuritySettings.Level;
 
 /**
- * What the operator fixed with variables, and with it the installation profile: the bounds of the security settings and the values they start with.
- * A value the gateway cannot accept is a start-up error with the reason the contract names.
+ * What the operator fixed with variables, and with it the installation profile: the values the security settings start with and what the
+ * operator forbids. A value the gateway cannot accept is a start-up error with the reason the contract names.
+ *
+ * <p>The administrator, not the operator, opens the loosenings. The variables of the confirmation policy are first the initial values ({@code floor},
+ * {@code defaultLevel}, {@code userChoice}); they bound the administrator only when set explicitly: {@code MCP_CONFIRMATION_FLOOR} is then a hard
+ * minimum ({@code explicitFloor}), {@code MCP_CONFIRMATION_USER_CHOICE=false} and {@code MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED=false} close the switch
+ * ({@code userChoiceAllowed}, {@code autoAcceptAllowed}). A variable that is not set bounds nothing, and the automatic acceptance always starts off.
  *
  * <p>The profile and the confirmation values are read here by the names the contract gives ({@code MCP_DEPLOYMENT_PROFILE},
  * {@code MCP_CONFIRMATION_FLOOR}, {@code MCP_CONFIRMATION_DEFAULT}, {@code MCP_CONFIRMATION_USER_CHOICE}) so that this part works on its own. The
@@ -15,11 +20,11 @@ import pl.aiwcorpo.mcp.gateway.settings.SecuritySettings.Level;
  * reader and that one must become a single class, with the profile as a parameter of {@link SecuritySettingsRules}.
  */
 public record OperatorSettings(Profile profile, Level floor, Level defaultLevel, boolean userChoice, Integer adminMfaMaxAgeCap, boolean adminMfaOff,
-                               boolean autoAcceptAllowed) {
+                               boolean autoAcceptAllowed, Level explicitFloor, boolean userChoiceAllowed) {
 
     public enum Profile {
-        ENTERPRISE("enterprise", Level.WRITES, Level.WRITES, false, Level.NONE, false),
-        CLOUD("cloud", Level.DESTRUCTIVE, Level.DESTRUCTIVE, true, Level.DESTRUCTIVE, true);
+        ENTERPRISE("enterprise", Level.WRITES, Level.WRITES, false, Level.NONE),
+        CLOUD("cloud", Level.DESTRUCTIVE, Level.DESTRUCTIVE, true, Level.DESTRUCTIVE);
 
         final String wire;
         final Level floor;
@@ -27,15 +32,13 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
         final boolean userChoice;
         /** The lowest floor the profile accepts: in the cloud the owner of an account never goes below destructive. */
         final Level minimumFloor;
-        final boolean autoAcceptAllowed;
 
-        Profile(String wire, Level floor, Level defaultLevel, boolean userChoice, Level minimumFloor, boolean autoAcceptAllowed) {
+        Profile(String wire, Level floor, Level defaultLevel, boolean userChoice, Level minimumFloor) {
             this.wire = wire;
             this.floor = floor;
             this.defaultLevel = defaultLevel;
             this.userChoice = userChoice;
             this.minimumFloor = minimumFloor;
-            this.autoAcceptAllowed = autoAcceptAllowed;
         }
     }
 
@@ -61,8 +64,9 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
     public static final String MFA_OFF = "MCP_ADMIN_MFA_OFF";
     public static final String AUTO_ACCEPT_ALLOWED = "MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED";
 
+    /** The lowest floor the administrator may write: the minimum of the profile, raised to an explicitly set {@code MCP_CONFIRMATION_FLOOR}. */
     public Level minimumFloor() {
-        return profile.minimumFloor;
+        return explicitFloor == null ? profile.minimumFloor : Level.max(profile.minimumFloor, explicitFloor);
     }
 
     /** The values of the settings before the first write: the profile and the operator decide, the rest is off. */
@@ -81,7 +85,7 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
 
     /** The lowest bounds of an installation that sets nothing; the bounds tests and the fail-closed answer of the store use it. */
     public static OperatorSettings of(Profile profile) {
-        return new OperatorSettings(profile, profile.floor, profile.defaultLevel, profile.userChoice, null, false, profile.autoAcceptAllowed);
+        return new OperatorSettings(profile, profile.floor, profile.defaultLevel, profile.userChoice, null, false, true, null, true);
     }
 
     /**
@@ -90,9 +94,11 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
      */
     public static OperatorSettings read(Function<String, String> env, boolean devMode) {
         Profile profile = profile(value(env, PROFILE));
-        Level floor = level(env, FLOOR).orElse(profile.floor);
+        Level explicitFloor = level(env, FLOOR).orElse(null);
+        Level floor = explicitFloor != null ? explicitFloor : profile.floor;
         Level byDefault = level(env, DEFAULT).orElse(profile.defaultLevel);
-        boolean userChoice = bool(env, USER_CHOICE).orElse(profile.userChoice);
+        Optional<Boolean> userChoiceSet = bool(env, USER_CHOICE);
+        boolean userChoice = userChoiceSet.orElse(profile.userChoice);
         if (floor.compareTo(profile.minimumFloor) < 0) {
             throw new Refused("confirmation_floor_below_minimum", "minimum " + profile.minimumFloor.wire());
         }
@@ -115,8 +121,8 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
         if (off && !devMode) {
             throw new Refused("admin_mfa_off_not_allowed", MFA_OFF + " is a development aid");
         }
-        boolean autoAccept = bool(env, AUTO_ACCEPT_ALLOWED).orElse(profile.autoAcceptAllowed);
-        return new OperatorSettings(profile, floor, byDefault, userChoice, cap, off, autoAccept);
+        boolean autoAccept = bool(env, AUTO_ACCEPT_ALLOWED).orElse(true);
+        return new OperatorSettings(profile, floor, byDefault, userChoice, cap, off, autoAccept, explicitFloor, userChoiceSet.orElse(true));
     }
 
     private static Profile profile(String text) {
