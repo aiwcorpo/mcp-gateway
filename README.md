@@ -89,6 +89,9 @@ and `If-Match`). The operator sets the bounds and the starting values; an instal
 | `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` | not set (allowed) | `false` forbids the administrator to switch on the automatic acceptance of a change that only touches `title` or `description`. It never changes the starting value, which is off. |
 | `MCP_ADMIN_MFA_OFF` | `false` | Development only: every token counts as a fresh MFA. The gateway does not start with `true` outside dev mode (the `devstack` profile and `allow-test-keys`). |
 
+To keep the lock of earlier versions in `enterprise`, set `MCP_CONFIRMATION_USER_CHOICE=false`, `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED=false` and
+`MCP_CONFIRMATION_FLOOR=writes`. Starting the default below `writes` needs `MCP_CONFIRMATION_FLOOR` too, which then also bounds the administrator.
+
 A settings row that cannot be read or is not a valid document stops the gateway at start (it fails closed); once running, an unreadable document
 means the strictest values: a window of 300 s, every approval needing a fresh MFA, no automatic acceptance. The list of the registry
 (`GET /admin/v1/registry/servers`) and `GET /admin/v1/always-confirm` answer `503 upstream_unavailable` when the always-confirm marks cannot be read, and a

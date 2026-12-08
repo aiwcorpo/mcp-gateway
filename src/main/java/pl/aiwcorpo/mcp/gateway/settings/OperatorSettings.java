@@ -83,7 +83,7 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
         return read(environment::getProperty, devMode);
     }
 
-    /** The lowest bounds of an installation that sets nothing; the bounds tests and the fail-closed answer of the store use it. */
+    /** The default limits of an installation that sets nothing, with every switch allowed; for tests only, never a fail-closed answer. */
     public static OperatorSettings of(Profile profile) {
         return new OperatorSettings(profile, profile.floor, profile.defaultLevel, profile.userChoice, null, false, true, null, true);
     }

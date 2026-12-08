@@ -12,7 +12,7 @@ integration builds tag the image `m6-<short sha>`.
   window, on the next request of every instance. With `requireMfaForAllApprovals` every approval of a tool, resource, resource template and prompt needs a
   fresh MFA. Migration `V21`. New operator settings: `MCP_DEPLOYMENT_PROFILE`, `MCP_ADMIN_MFA_MAX_AGE_CAP`, `MCP_ADMIN_MFA_OFF` (dev mode only, the
   gateway refuses to start with it otherwise), `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` and `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`,
-  `MCP_CONFIRMATION_USER_CHOICE` as starting values; what they forbid is described in the next entry. Nothing changes for an installation that sets nothing. At start the gateway writes a
+  `MCP_CONFIRMATION_USER_CHOICE` as starting values; what they forbid is described in the next entry. Nothing changes at start for an installation that sets nothing, but in `enterprise` an administrator can now loosen the settings (next entry). At start the gateway writes a
   stored value that is outside the bounds back inside them and audits it as `security_settings_clamped`; changes are `security_settings_changed` with
   `settingsBefore` and `settingsAfter`.
 - Operators: in the `enterprise` profile the administrator, not an environment variable, now opens the user choice, the automatic acceptance of
@@ -22,7 +22,7 @@ integration builds tag the image `m6-<short sha>`.
   floor an administrator can write (`confirmation_floor_below_minimum`). The starting values are unchanged (floor and default `writes`, user choice off,
   automatic acceptance off), so an installation that sets nothing behaves as before until an administrator changes the document. Before upgrading, if
   you rely on the old lock, set `MCP_CONFIRMATION_USER_CHOICE=false` and `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED=false` and set `MCP_CONFIRMATION_FLOOR=writes`
-  (and `MCP_CONFIRMATION_DEFAULT=writes`) explicitly. `MCP_CONFIRMATION_USER_CHOICE=true` still also starts the choice switched on.
+  explicitly; `MCP_CONFIRMATION_DEFAULT` is only a starting value and is held at the floor or above anyway. `MCP_CONFIRMATION_USER_CHOICE=true` still also starts the choice switched on.
 - With `autoAcceptDescriptionChanges` on, a pending tool, resource, resource template or prompt whose only difference from the approved definition is
   `title` or `description` is approved by the gateway (audit `description_change_auto_approved`, `definitionHashBefore` and `definitionHash`, no actor). Off by
   default. Tool descriptions are read by the model, so this accepts a text nobody has read: check it before switching it on. It never applies to a first
