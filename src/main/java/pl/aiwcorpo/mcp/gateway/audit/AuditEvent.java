@@ -183,6 +183,13 @@ public final class AuditEvent {
         return this;
     }
 
+    /** The confirmation level a user had chosen and chose now; null is no choice. The two always come together. */
+    public AuditEvent confirmationLevel(String before, String after) {
+        fields.put("levelBefore", before);
+        fields.put("levelAfter", after);
+        return this;
+    }
+
     /** Revision of the policy data the decision was made with (C7); 0 is not recorded: it names no data. */
     public AuditEvent policyRevision(long revision) {
         if (revision > 0) {

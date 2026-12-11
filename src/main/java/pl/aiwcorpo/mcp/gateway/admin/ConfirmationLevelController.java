@@ -3,6 +3,7 @@ package pl.aiwcorpo.mcp.gateway.admin;
 import java.io.IOException;
 import java.util.Optional;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
@@ -23,6 +24,7 @@ import pl.aiwcorpo.mcp.gateway.config.GatewayProperties;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationPolicy;
 import pl.aiwcorpo.mcp.gateway.settings.SecuritySettings.Level;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsService;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -32,7 +34,7 @@ import tools.jackson.databind.node.ObjectNode;
  * C5 {@code getConfirmationLevel} and {@code putConfirmationLevel} for the calling user, the {@code sub} of the BFF's user token:
  * the confirmation policy of the security settings in force and the user's own level. A user only raises it from the floor; a change that lowers the effective level
  * needs a fresh MFA (C5 Fresh MFA), raising needs nothing. A change is audited as {@code admin_change} with reason
- * {@code confirmation_level_changed}; the levels themselves go to the log, because the event has no field for them.
+ * {@code confirmation_level_changed} with {@code levelBefore} and {@code levelAfter}.
  */
 @RestController
 @RequestMapping("/admin/v1/me/confirmation-level")
@@ -41,6 +43,7 @@ public class ConfirmationLevelController {
     private static final int MAX_BODY = 1024;
 
     private final ConfirmationLevels levels;
+    private final ObjectProvider<SecuritySettingsService> settings;
     private final FreshMfa mfa;
     private final AuditLog audit;
     private final String componentId;
@@ -48,9 +51,10 @@ public class ConfirmationLevelController {
     private final JsonMapper json;
     private final JsonMapper requestJson;
 
-    public ConfirmationLevelController(ConfirmationLevels levels, FreshMfa mfa, AuditLog audit, GatewayProperties properties, JsonMapper json,
-                                       @Qualifier("requestJson") JsonMapper requestJson) {
+    public ConfirmationLevelController(ConfirmationLevels levels, ObjectProvider<SecuritySettingsService> settings, FreshMfa mfa, AuditLog audit,
+                                       GatewayProperties properties, JsonMapper json, @Qualifier("requestJson") JsonMapper requestJson) {
         this.levels = levels;
+        this.settings = settings;
         this.mfa = mfa;
         this.audit = audit;
         this.componentId = properties.componentId();
@@ -76,7 +80,8 @@ public class ConfirmationLevelController {
         GatewayUser user = GatewayUser.from(token);
         String requested = body.get("level").isNull() ? null : body.get("level").asString();
         Level current = levels.stored(user.sub()).orElse(null);
-        ConfirmationPolicy policy = levels.policy();
+        // The service needs the database and is asked for at the first request, as in DeploymentConfiguration. read() throws when the store does not answer (503); the fail-closed values of effective() would turn that into a false 409 here.
+        ConfirmationPolicy policy = ConfirmationPolicy.of(settings.getObject().read().view().settings());
         ConfirmationPolicy.Choice choice = policy.choose(current, requested, mfa.fresh(token));
         if (!choice.ok()) {
             if (choice.status() == 401) {
@@ -87,9 +92,8 @@ public class ConfirmationLevelController {
         if (choice.stored() != current) {
             levels.store(user.sub(), choice.stored());
             audit.emit(AuditEvent.of("admin_change", requestId, componentId).userWithoutClient(user).reason("confirmation_level_changed")
+                    .confirmationLevel(current == null ? null : current.wire(), choice.stored() == null ? null : choice.stored().wire())
                     .outcome("ok"));
-            org.slf4j.LoggerFactory.getLogger(ConfirmationLevelController.class).info("confirmation level of a user changed from {} to {}",
-                    current == null ? "default" : current.wire(), choice.stored() == null ? "default" : choice.stored().wire());
         }
         return responses.ok(requestId, view(policy, choice.stored()));
     }

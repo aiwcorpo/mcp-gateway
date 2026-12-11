@@ -51,7 +51,7 @@ class ConfirmationLevelVectorsTest {
     @TestFactory
     List<DynamicTest> everyVector() {
         List<Vectors.Vector> vectors = Vectors.of("confirmation-level");
-        assertThat(vectors).hasSize(41);
+        assertThat(vectors).hasSize(42);
         return vectors.stream().map(v -> DynamicTest.dynamicTest(v.name(), () -> run(v.document()))).toList();
     }
 
@@ -76,6 +76,12 @@ class ConfirmationLevelVectorsTest {
                 if (choice.ok()) {
                     assertThat(choice.stored() == null ? null : choice.stored().wire()).as(why).isEqualTo(text(expected, "stored"));
                     assertThat(choice.effective().wire()).as(why).isEqualTo(expected.path("effective").asString());
+                    Level before = level(input, "currentLevel");
+                    assertThat(choice.stored() != before).as(why + " audited").isEqualTo(expected.has("audit"));
+                    if (expected.has("audit")) {
+                        assertThat(before == null ? null : before.wire()).as(why).isEqualTo(text(expected.path("audit"), "levelBefore"));
+                        assertThat(choice.stored() == null ? null : choice.stored().wire()).as(why).isEqualTo(text(expected.path("audit"), "levelAfter"));
+                    }
                 } else {
                     assertThat(choice.status()).as(why).isEqualTo(expected.path("status").asInt());
                     assertThat(choice.error()).as(why).isEqualTo(expected.path("error").asString());
