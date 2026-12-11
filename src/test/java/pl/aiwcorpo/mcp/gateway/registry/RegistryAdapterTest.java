@@ -80,7 +80,7 @@ class RegistryAdapterTest extends GatewayTestBase {
     @AfterEach
     void wipe() {
         for (String table : List.of("registry_tools", "registry_primitives", "registry_servers", "registry_risk_floor", "registry_policies", "registry_namespaces",
-                "kill_switches", "kill_switches_primitive", "servers")) {
+                "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_group_floor", "servers")) {
             jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(SERVER).update();
         }
     }

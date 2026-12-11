@@ -205,7 +205,7 @@ class CloudProfileTest {
     }
 
     @Test
-    void aPersonWithoutGroupsGetsNoToolAndNoAdministration() throws Exception {
+    void aPersonOutsideTheGroupsGetsNoToolAndAMemberIsNoAdministrator() throws Exception {
         String outside = env.idp.token(person(), "outsider", List.of("other-group"));
         assertThat(tools(outside)).isEmpty();
         String member = bffToken(person(), PERSON_GROUPS, true);
@@ -230,6 +230,8 @@ class CloudProfileTest {
         assertThat(raised.statusCode()).as("raising needs nothing: " + raised.body()).isEqualTo(200);
         assertThat(JSON.readTree(raised.body()).toString()).isEqualTo(
                 "{\"floor\":\"destructive\",\"default\":\"destructive\",\"userChoice\":true,\"userLevel\":\"writes\",\"effectiveLevel\":\"writes\"}");
+        await().atMost(Duration.ofSeconds(5)).until(() -> cloud.output().lines().anyMatch(line -> line.contains("\"reason\":\"confirmation_level_changed\"")
+                && line.contains("\"levelBefore\":null") && line.contains("\"levelAfter\":\"writes\"") && line.contains(sub)));
         assertThat(asksForACode(tools(token).get("jira__add_comment"))).isTrue();
         assertThat(toolError(comment(token, "ABC-82")).path("error").asString()).isEqualTo("confirmation_required");
         assertThat(comments()).as("nothing is sent before the code").isEqualTo(before + 1);
@@ -326,6 +328,55 @@ class CloudProfileTest {
             assertThat(bff("PUT", settings, bffToken(ADMIN_SUB, admin, true), document.toString(), Map.of("If-Match", etag(now))).statusCode())
                     .isEqualTo(200);
         }
+    }
+
+    @Test
+    void anAdministratorWhoLowersTheDefaultLetsAnUpdateRunWithoutACode() throws Exception {
+        String token = userToken(person());
+        List<String> admin = List.of("mcp-platform-admin");
+        String settings = "/admin/v1/settings/security";
+        await().atMost(Duration.ofSeconds(10)).until(() -> tools(token).containsKey("jira__add_comment"));
+
+        HttpResponse<String> read = bff("GET", settings, bffToken(ADMIN_SUB, admin, false), null, Map.of());
+        tools.jackson.databind.node.ObjectNode document = (tools.jackson.databind.node.ObjectNode) JSON.readTree(read.body());
+        document.remove("bounds");
+        document.remove("adminMfaOff");
+        document.put("confirmationDefault", "writes");
+        HttpResponse<String> raised = bff("PUT", settings, bffToken(ADMIN_SUB, admin, false), document.toString(), Map.of("If-Match", etag(read)));
+        assertThat(raised.statusCode()).as("raising the default tightens: " + raised.body()).isEqualTo(200);
+        try {
+            assertThat(asksForACode(tools(token).get("jira__add_comment"))).as("UPDATE at the default writes").isTrue();
+            assertThat(toolError(comment(token, "ABC-101")).path("error").asString()).isEqualTo("confirmation_required");
+        } finally {
+            HttpResponse<String> now = bff("GET", settings, bffToken(ADMIN_SUB, admin, false), null, Map.of());
+            document.put("confirmationDefault", "destructive");
+            HttpResponse<String> lowered = bff("PUT", settings, bffToken(ADMIN_SUB, admin, true), document.toString(), Map.of("If-Match", etag(now)));
+            assertThat(lowered.statusCode()).as("lowering with a fresh MFA: " + lowered.body()).isEqualTo(200);
+        }
+        long before = comments();
+        assertThat(asksForACode(tools(token).get("jira__add_comment"))).isFalse();
+        HttpResponse<String> done = comment(token, "ABC-102");
+        assertThat(JSON.readTree(done.body()).path("result").path("isError").asBoolean()).as(done.body()).isFalse();
+        assertThat(comments()).isEqualTo(before + 1);
+    }
+
+    @Test
+    void anUnreadableSettingsStoreMakesAnUpdateAskForACode() throws Exception {
+        String token = userToken(person());
+        await().atMost(Duration.ofSeconds(10)).until(() -> tools(token).containsKey("jira__add_comment"));
+        long before = comments();
+        try (java.sql.Connection connection = java.sql.DriverManager.getConnection(database, "gateway", GatewayTestEnvironment.POSTGRES_PASSWORD);
+             java.sql.Statement statement = connection.createStatement()) {
+            statement.executeUpdate("ALTER TABLE security_settings RENAME TO security_settings_hidden");
+            try {
+                assertThat(asksForACode(tools(token).get("jira__add_comment"))).as("fail closed: the level is writes").isTrue();
+                assertThat(toolError(comment(token, "ABC-111")).path("error").asString()).isEqualTo("confirmation_required");
+                assertThat(comments()).as("nothing is sent before the code").isEqualTo(before);
+            } finally {
+                statement.executeUpdate("ALTER TABLE security_settings_hidden RENAME TO security_settings");
+            }
+        }
+        assertThat(asksForACode(tools(token).get("jira__add_comment"))).as("readable again").isFalse();
     }
 
     @Test
