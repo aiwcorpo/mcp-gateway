@@ -40,6 +40,16 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
             this.userChoice = userChoice;
             this.minimumFloor = minimumFloor;
         }
+
+        /** The profile of a configured value; an unknown one is empty. */
+        public static Optional<Profile> of(String text) {
+            for (Profile profile : values()) {
+                if (profile.wire.equals(text)) {
+                    return Optional.of(profile);
+                }
+            }
+            return Optional.empty();
+        }
     }
 
     /** A refusal to start; {@code reason} is the code of the contract. */
@@ -129,12 +139,7 @@ public record OperatorSettings(Profile profile, Level floor, Level defaultLevel,
         if (text == null) {
             return Profile.ENTERPRISE;
         }
-        for (Profile profile : Profile.values()) {
-            if (profile.wire.equals(text)) {
-                return profile;
-            }
-        }
-        throw new Refused("deployment_profile_invalid", PROFILE + " is neither enterprise nor cloud");
+        return Profile.of(text).orElseThrow(() -> new Refused("deployment_profile_invalid", PROFILE + " is neither enterprise nor cloud"));
     }
 
     private static Optional<Level> level(Function<String, String> env, String name) {

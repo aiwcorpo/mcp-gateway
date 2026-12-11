@@ -52,6 +52,22 @@ Required, in `deploy/gateway.env`. The Compose files set the database, Redis and
 
 Optional settings (allowed AI clients, rate limits, own certificate on the public port, refused server addresses) are listed in `src/main/resources/application.yml`.
 
+### Installation profile and confirmation levels
+
+`MCP_DEPLOYMENT_PROFILE` is `enterprise` (the default) or `cloud`, the same value as for the broker and the portal. It decides the starting values below
+and the bounds of the security settings; a setting the profile does not allow stops the start with the reason of the contract.
+
+| Setting | `enterprise` | `cloud` | Meaning |
+| --- | --- | --- | --- |
+| `MCP_CONFIRMATION_FLOOR` | `writes` | `destructive` | Level nobody goes below. `cloud` refuses `none`. |
+| `MCP_CONFIRMATION_DEFAULT` | `writes` | `destructive` | Level of a user who chose nothing; not below the floor. |
+| `MCP_CONFIRMATION_USER_CHOICE` | `false` | `true` | Whether a user may raise their own level (`PUT /admin/v1/me/confirmation-level`). |
+
+`writes` asks for a code for every `UPDATE` and `DESTRUCTIVE` call, `destructive` for `DESTRUCTIVE` only, `none` for nothing. A user only raises the
+level; lowering it again needs a fresh MFA. These variables are the starting values: a call follows the floor, default and user choice of the stored
+security settings below. With the user choice switched off a stored level above the default still counts, one below it does not. A tool marked
+"always confirm" needs a code at every level. Agents keep the rule of `writes` at every level.
+
 ### Servers behind an intermediary
 
 A server can sit behind an intermediary gateway or reverse proxy. Three connection options of a server describe that: `wellKnownLocation` (`path` puts the well-known documents next to the MCP endpoint), `jwtHeader` (the header that carries the internal JWT, `Authorization` by default) and `intermediary.credentialRef` (the name of a file `<credentialRef>.json` in `MCP_BOUND_SECRETS_DIR`, which holds the client credentials of the intermediary and the origins its token may be sent to). The token of the intermediary goes in `Authorization` over https only, and the internal JWT then goes in the configured header.

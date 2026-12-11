@@ -5,6 +5,17 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
+- Installation profile and confirmation levels (contracts 9.0.0): `MCP_DEPLOYMENT_PROFILE` is `enterprise` (the default, nothing changes) or `cloud`,
+  the same value as for the broker and the portal; an unknown value stops the start (`deployment_profile_invalid`). The levels are `none`, `destructive`
+  (a code for `DESTRUCTIVE` only) and `writes` (a code for `UPDATE` and `DESTRUCTIVE`, as before). A call follows the floor, default and user choice of
+  the security settings in force below, which start from `writes`, `writes`, `false` in `enterprise` and `destructive`, `destructive`, `true` in `cloud`.
+  `GET` and `PUT /admin/v1/me/confirmation-level` show and set the level of the calling user: only while the user choice is on (`409
+  confirmation_level_fixed` otherwise), never below the floor (`422 confirmation_level_below_floor`), and a change that lowers the level needs a fresh MFA
+  (`401 step_up_required`). The level of a user is `max(floor, choice ?? default)` with the user choice; without it a stored choice below the default
+  stops counting and one above it stays, so switching the choice off never lowers anyone. `tools/list`, the catalog and `tools/call` follow the level of
+  the caller; an `UPDATE` or `DESTRUCTIVE` call that runs without a code because the level does not ask for one is audited as `tool_call` with reason
+  `confirmation_not_required`. Agents keep their ceiling and the code rule of `writes` at every level. A stored choice that cannot be read counts as
+  `writes`. The offboarding purge removes a user's choice. TTL, attempts and the binding of a code are unchanged. Migration `V22`.
 - Security settings (contracts 9.0.0): `GET` and `PUT /admin/v1/settings/security` read and write one stored document with the window of the fresh MFA
   (`adminMfaMaxAge`, 300 to 900 s), the confirmation floor, default and user choice, `requireMfaForAllApprovals` and
   `autoAcceptDescriptionChanges`, with `ETag` and `If-Match` (`428`, `412`), inside bounds that the response lists. A write that loosens anything needs a
@@ -30,8 +41,8 @@ integration builds tag the image `m6-<short sha>`.
   or while `requireMfaForAllApprovals` is on. At most 10 such approvals per server per minute; the rest waits for an administrator.
 - A tool whose approved risk is `UPDATE` or `DESTRUCTIVE` can be marked to always need a confirmation code: `PUT` and `DELETE
   /admin/v1/registry/servers/{serverId}/tools/{tool}/always-confirm`, `GET /admin/v1/always-confirm`, `alwaysConfirm` in the registry list. Removing the
-  mark needs a fresh MFA. The marks are stored (migration `V21`); a code is not yet asked for because of a mark until the confirmation rule reads
-  `AlwaysConfirmMarks`.
+  mark needs a fresh MFA. The marks are stored (migration `V21`). A call to a marked tool needs a code at every confirmation level, in `tools/list`,
+  the catalog and `tools/call`; when the marks cannot be read every `UPDATE` and `DESTRUCTIVE` tool needs one.
 - The registry list shows `riskLowered` for a pending tool of a foreign server only when its `riskHint` is below the floor of the name.
 - The internal JWT of an autonomous agent carries `pty: agent`, to servers and to the broker; a person's token is unchanged. It is sent only to a
   server whose approved manifest has `contractsVersion` 8.0.0 or later and to a broker confirmed at 8.0.0 or later in `MCP_BROKER_CONTRACTS_VERSION`

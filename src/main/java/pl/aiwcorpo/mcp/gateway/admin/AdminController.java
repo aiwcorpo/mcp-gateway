@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import jakarta.servlet.http.HttpServletRequest;
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
+import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels;
 import pl.aiwcorpo.mcp.gateway.authz.ToolAuthorizer;
 import pl.aiwcorpo.mcp.gateway.authz.ToolDecision;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
@@ -50,9 +51,18 @@ public class AdminController {
     private final DefinitionGuard definitionGuard;
     private final KillSwitches killSwitches;
     private final RegistryService registered;
+    private final ConfirmationLevels levels;
 
     public AdminController(ServerRegistry registry, ToolAuthorizer authorizer, JsonMapper json, String componentId,
                            DefinitionGuard definitionGuard, KillSwitches killSwitches, RegistryService registered) {
+        this(registry, authorizer, json, componentId, definitionGuard, killSwitches, registered, ConfirmationLevels.writesOnly());
+    }
+
+    /** @param levels the confirmation level of the caller, for {@code requiresConfirmation} of each tool */
+    public AdminController(ServerRegistry registry, ToolAuthorizer authorizer, JsonMapper json, String componentId,
+                           DefinitionGuard definitionGuard, KillSwitches killSwitches, RegistryService registered,
+                           ConfirmationLevels levels) {
+        this.levels = levels;
         this.registered = registered;
         this.registry = registry;
         this.authorizer = authorizer;
@@ -73,6 +83,7 @@ public class AdminController {
         }
         ObjectNode body = json.createObjectNode();
         ArrayNode servers = body.putArray("servers");
+        ConfirmationLevels.Rule codeRule = levels.forUser(user);
         for (McpServer server : registry.all()) {
             ObjectNode entry = servers.addObject();
             entry.put("serverId", server.serverId());
@@ -100,7 +111,7 @@ public class AdminController {
                 if (disabledBy != null) {
                     item.put("disabledBy", disabledBy);
                 }
-                item.put("requiresConfirmation", tool.requiresConfirmation());
+                item.put("requiresConfirmation", codeRule.of(server.serverId(), tool.name(), tool.risk().name()).required());
             }
             catalogEntries(user, server, entry);
         }

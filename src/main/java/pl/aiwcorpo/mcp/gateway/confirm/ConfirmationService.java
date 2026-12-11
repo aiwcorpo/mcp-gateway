@@ -94,9 +94,17 @@ public final class ConfirmationService {
     private final Clock clock;
     private final int pendingLimit;
     private final Supplier<String> ids;
+    private final ConfirmationLevels levels;
 
     public ConfirmationService(ConfirmationStore store, AuthenticatorPort broker, AuditLog audit, String componentId, Clock clock,
                                int pendingLimit, Supplier<String> ids) {
+        this(store, broker, audit, componentId, clock, pendingLimit, ids, ConfirmationLevels.writesOnly());
+    }
+
+    /** @param levels which calls need a code for which user; {@link ConfirmationLevels#writesOnly()} is the rule of 8.x */
+    public ConfirmationService(ConfirmationStore store, AuthenticatorPort broker, AuditLog audit, String componentId, Clock clock,
+                               int pendingLimit, Supplier<String> ids, ConfirmationLevels levels) {
+        this.levels = levels;
         this.store = store;
         this.broker = broker;
         this.audit = audit;
@@ -106,9 +114,14 @@ public final class ConfirmationService {
         this.ids = ids;
     }
 
-    /** Offboarding: the pending operations of the user, their traces and the burn marker of the current epoch are removed. */
+    /** Offboarding: the pending operations of the user, their traces, the burn marker of the current epoch and the stored confirmation level are removed. */
     public void purge(String sub) throws ConfirmationStore.StoreUnavailableException {
         store.deleteUser(sub, store.epochStartedAt(clock.millis()));
+        levels.forget(sub);
+    }
+
+    public ConfirmationLevels levels() {
+        return levels;
     }
 
     // ---------------------------------------------------------------- first call

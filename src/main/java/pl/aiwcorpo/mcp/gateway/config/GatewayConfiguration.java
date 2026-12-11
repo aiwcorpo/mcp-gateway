@@ -263,8 +263,9 @@ public class GatewayConfiguration {
     @Bean
     AdminController adminController(ServerRegistry registry, ToolAuthorizer authorizer, JsonMapper gatewayJson,
                                     GatewayProperties properties, DefinitionGuard definitionGuard, KillSwitches killSwitches,
-                                    RegistryService registryService) {
-        return new AdminController(registry, authorizer, gatewayJson, properties.componentId(), definitionGuard, killSwitches, registryService);
+                                    RegistryService registryService, pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels confirmationLevels) {
+        return new AdminController(registry, authorizer, gatewayJson, properties.componentId(), definitionGuard, killSwitches, registryService,
+                confirmationLevels);
     }
 
     @Bean
@@ -719,14 +720,14 @@ public class GatewayConfiguration {
 
     @Bean
     ConfirmationService confirmationService(ConfirmationStore store, BrokerClient broker, AuditLog audit, Clock clock,
-                                            GatewayProperties properties) {
+                                            GatewayProperties properties, pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels levels) {
         java.security.SecureRandom random = new java.security.SecureRandom();
         return new ConfirmationService(store, broker, audit, properties.componentId(), clock,
                 properties.confirmations().pendingLimit(), () -> {
                     byte[] bytes = new byte[16];
                     random.nextBytes(bytes);
                     return "cnf_" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-                });
+                }, levels);
     }
 
     @Bean
@@ -908,10 +909,11 @@ public class GatewayConfiguration {
         return new ServerController(servers, gatewayJson, mfa);
     }
 
+    /** The settings are asked for at the first check: they need the database, and the start-up checks (the key loader) come first. */
     @Bean
-    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit, SecuritySettingsService securitySettings) {
+    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit, ObjectProvider<SecuritySettingsService> securitySettings) {
         return new FreshMfa(properties.admin().mfaAcrValues(), properties.admin().mfaAmrValues(), clock, audit, properties.componentId(),
-                securitySettings::effective);
+                () -> securitySettings.getObject().effective());
     }
 
     /** The bounds the operator fixed; a value the gateway cannot accept stops the start. The freshness check may be off only in dev mode (both consents). */

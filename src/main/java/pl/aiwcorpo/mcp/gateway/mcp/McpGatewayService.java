@@ -35,6 +35,8 @@ import pl.aiwcorpo.mcp.gateway.authz.ToolDecision;
 import pl.aiwcorpo.mcp.gateway.broker.Credential;
 import pl.aiwcorpo.mcp.gateway.broker.CredentialService;
 import pl.aiwcorpo.mcp.gateway.broker.Resolution;
+import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels;
+import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationPolicy;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationRules;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationService;
 import pl.aiwcorpo.mcp.gateway.confirm.OperationDescription;
@@ -301,10 +303,12 @@ public class McpGatewayService {
         // The list the client sees is built from the approved definitions; the server's own list only decides which of them
         // may be shown now (CC-133).
         DefinitionGuard.Reading reading = definitions(ctx, server);
+        ConfirmationLevels.Rule codeRule = confirmations.levels().forUser(ctx.user());
         for (ToolDefinition definition : inScope) {
             Verdict verdict = reading.verdicts().getOrDefault(definition.name(), Verdict.NOT_SERVED);
             if (ListedTools.listed(candidate(server, definition, verdict != Verdict.NOT_SERVED, verdict == Verdict.INTACT, allowed))) {
-                out.add(new ToolsPage.Entry<>(server.qualifiedName(definition), listed(server, definition, definition.definition())));
+                boolean code = codeRule.of(server.serverId(), definition.name(), definition.risk().name()).required();
+                out.add(new ToolsPage.Entry<>(server.qualifiedName(definition), listed(server, definition, definition.definition(), code)));
             }
         }
         return out;
@@ -321,10 +325,11 @@ public class McpGatewayService {
                 allowed.getOrDefault(tool.name(), false));
     }
 
-    private ObjectNode listed(McpServer server, ToolDefinition definition, JsonNode source) {
+    /** {@code code}: the confirmation level of the caller asks for a code for this tool, so the schema gets the field. */
+    private ObjectNode listed(McpServer server, ToolDefinition definition, JsonNode source, boolean code) {
         ObjectNode copy = (ObjectNode) source.deepCopy();
         copy.put("name", server.qualifiedName(definition));
-        if (definition.requiresConfirmation()) {
+        if (code) {
             addConfirmationCode(copy);
         }
         return copy;
@@ -570,8 +575,10 @@ public class McpGatewayService {
                     unavailable ? errors.error("upstream_unavailable", "The policy service is unavailable. Try again later.")
                             : errors.error("internal_error", "The call could not be completed."));
         }
+        ConfirmationPolicy.Requirement codeRule = confirmations.levels().requirement(ctx.user(), server.serverId(), tool.name(),
+                tool.risk().name());
         CallState state = new CallState();
-        state.keepCredential = !tool.requiresConfirmation() || arguments.has("confirmation_code");
+        state.keepCredential = !codeRule.required() || arguments.has("confirmation_code");
         state.forbidden = !mayCall && "policy_forbid".equals(toolLevel.reason());
         state.aboveMaxRisk = !mayCall && AgentCeilingAuthorizer.MAX_RISK.equals(toolLevel.reason());
         CallOrder.Verdict verdict = CallOrder.decide(mayCall, throughEndpoint(ctx, server, tool),
@@ -619,13 +626,18 @@ public class McpGatewayService {
         decisionEvent(ctx, server, tool, "allow", null, null);
 
         String callKey = null;
-        if (tool.requiresConfirmation()) {
+        if (codeRule.required()) {
             Confirmed confirmed = confirm(ctx, server, tool, arguments, started, argsLength);
             if (confirmed.refusal() != null) {
                 return confirmed.refusal();
             }
             callKey = confirmed.confirmationId();
             arguments = confirmed.arguments();
+        } else if (codeRule.auditReason() != null && arguments.has("confirmation_code")) {
+            // A client that listed the tools before the level changed may still send a code; it is no argument of the server's tool.
+            ObjectNode withoutCode = ((ObjectNode) arguments).deepCopy();
+            withoutCode.remove("confirmation_code");
+            arguments = withoutCode;
         }
 
         ObjectNode request = request("tools/call");
@@ -669,7 +681,8 @@ public class McpGatewayService {
         }
         ObjectNode shaped = withGatewayLinks(server, (ObjectNode) result);
         boolean linksRemoved = removeForeignLinks(server, shaped);
-        return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", linksRemoved ? LinkBlocks.REFUSED : null, null, shaped);
+        return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow",
+                linksRemoved ? LinkBlocks.REFUSED : codeRule.auditReason(), null, shaped);
     }
 
     /**
