@@ -72,7 +72,7 @@ public class ConfirmationLevels {
     }
 
     /**
-     * The rule for one user, the settings and the stored choice read at most once (a list of tools asks it for every tool). A choice that
+     * The rule for one user, the settings and the stored choice read at most once (a list of tools asks it for every tool, from several threads at once). A choice that
      * cannot be read makes every UPDATE and DESTRUCTIVE call need a code. An agent keeps the rule of 8.x whatever the settings say: it has
      * no authenticator, so an UPDATE its {@code maxRisk} allows still ends in {@code principal_not_eligible}, and a level below writes would
      * otherwise let it write without anyone confirming (the level never opens anything for agents).
@@ -89,14 +89,17 @@ public class ConfirmationLevels {
             if ("READ_ONLY".equals(risk)) {
                 return READ_ONLY;
             }
-            if (now[0] == null) {
-                now[0] = policy.get();
-                if (now[0].choiceCanCount()) {
-                    try {
-                        chosen[0] = stored(user.sub()).orElse(null);
-                    } catch (DataAccessException e) {
-                        failed[0] = true;
-                        log.warn("the confirmation level of a user could not be read, a code is asked for: {}", e.getClass().getName());
+            // tools/list reads the servers on several threads with one rule.
+            synchronized (now) {
+                if (now[0] == null) {
+                    now[0] = policy.get();
+                    if (now[0].choiceCanCount()) {
+                        try {
+                            chosen[0] = stored(user.sub()).orElse(null);
+                        } catch (DataAccessException e) {
+                            failed[0] = true;
+                            log.warn("the confirmation level of a user could not be read, a code is asked for: {}", e.getClass().getName());
+                        }
                     }
                 }
             }
