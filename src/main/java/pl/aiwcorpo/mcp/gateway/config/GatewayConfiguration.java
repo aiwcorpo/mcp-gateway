@@ -2,6 +2,7 @@ package pl.aiwcorpo.mcp.gateway.config;
 
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Optional;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -61,14 +62,28 @@ import pl.aiwcorpo.mcp.gateway.confirm.RedisConfirmationStore;
 import pl.aiwcorpo.mcp.gateway.auth.PublicUrls;
 import pl.aiwcorpo.mcp.gateway.auth.ResourceMetadata;
 import pl.aiwcorpo.mcp.gateway.authz.CedarToolAuthorizer;
+import pl.aiwcorpo.mcp.gateway.admin.AlwaysConfirmController;
 import pl.aiwcorpo.mcp.gateway.admin.FreshMfa;
+import pl.aiwcorpo.mcp.gateway.admin.SecuritySettingsController;
+import pl.aiwcorpo.mcp.gateway.confirm.AlwaysConfirmMarks;
+import pl.aiwcorpo.mcp.gateway.settings.OperatorSettings;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsService;
+import pl.aiwcorpo.mcp.gateway.settings.SecuritySettingsStore;
 import pl.aiwcorpo.mcp.gateway.admin.PolicyController;
+import pl.aiwcorpo.mcp.gateway.admin.ForeignServerController;
 import pl.aiwcorpo.mcp.gateway.admin.ServerController;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyDataStore;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
 import pl.aiwcorpo.mcp.gateway.registry.DevBootstrap;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignConnector;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignServerAdmin;
+import pl.aiwcorpo.mcp.gateway.registry.ForeignRegistration;
 import pl.aiwcorpo.mcp.gateway.registry.ServerAdmin;
+import pl.aiwcorpo.mcp.gateway.registry.ServerConfig;
 import pl.aiwcorpo.mcp.gateway.registry.ServerChecks;
+import pl.aiwcorpo.mcp.gateway.link.BoundSecrets;
+import pl.aiwcorpo.mcp.gateway.link.ConnectorEndpoint;
+import pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens;
 import pl.aiwcorpo.mcp.gateway.link.PolicyDataPusher;
 import pl.aiwcorpo.mcp.gateway.link.ServerLinks;
 import pl.aiwcorpo.mcp.gateway.tracing.ClientLinkingReceiverHandler;
@@ -101,12 +116,16 @@ import pl.aiwcorpo.mcp.gateway.mcp.McpGatewayService;
 import pl.aiwcorpo.mcp.gateway.ratelimit.EndpointAuditThrottle;
 import pl.aiwcorpo.mcp.gateway.mcp.ToolsListCursor;
 import pl.aiwcorpo.mcp.gateway.mcp.ToolErrors;
+import pl.aiwcorpo.mcp.gateway.server.McpServer;
 import pl.aiwcorpo.mcp.gateway.server.ServerRegistry;
 import pl.aiwcorpo.mcp.gateway.tls.InternalTls;
+import pl.aiwcorpo.mcp.gateway.upstream.IntermediaryAccess;
 import pl.aiwcorpo.mcp.gateway.upstream.StreamableHttpClient;
+import pl.aiwcorpo.mcp.gateway.upstream.UpstreamException;
 import pl.aiwcorpo.mcp.gateway.upstream.UpstreamSessions;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 @Configuration
@@ -153,8 +172,9 @@ public class GatewayConfiguration {
 
     @Bean
     @DependsOn("devstackGuard")
-    ServerRegistry serverRegistry(MeterRegistry meters) {
+    ServerRegistry serverRegistry(MeterRegistry meters, ConnectorEndpoint connector) {
         ServerRegistry registry = new ServerRegistry();
+        registry.useConnector(connector);
         registry.bindTo(meters);
         return registry;
     }
@@ -243,8 +263,9 @@ public class GatewayConfiguration {
     @Bean
     AdminController adminController(ServerRegistry registry, ToolAuthorizer authorizer, JsonMapper gatewayJson,
                                     GatewayProperties properties, DefinitionGuard definitionGuard, KillSwitches killSwitches,
-                                    RegistryService registryService) {
-        return new AdminController(registry, authorizer, gatewayJson, properties.componentId(), definitionGuard, killSwitches, registryService);
+                                    RegistryService registryService, pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels confirmationLevels) {
+        return new AdminController(registry, authorizer, gatewayJson, properties.componentId(), definitionGuard, killSwitches, registryService,
+                confirmationLevels);
     }
 
     @Bean
@@ -379,8 +400,9 @@ public class GatewayConfiguration {
     /** Reads the policy data before the first request: without it every decision is a deny (policy_unavailable). */
     @Bean
     @DependsOn("devstackGuard")
-    PolicyService policyService(RegistryStore store, PolicyDataStore data, AuditLog audit, JsonMapper gatewayJson, GatewayProperties properties) {
-        return new PolicyService(store, data, audit, properties.componentId(), gatewayJson, properties.allowedClients()).start();
+    PolicyService policyService(RegistryStore store, PolicyDataStore data, AuditLog audit, JsonMapper gatewayJson, GatewayProperties properties,
+                                AgentStore agentStore) {
+        return new PolicyService(store, data, audit, properties.componentId(), gatewayJson, properties.allowedClients(), agentStore::all).start();
     }
 
     @Bean
@@ -449,7 +471,7 @@ public class GatewayConfiguration {
             throw new IllegalStateException("gateway.broker.url must be https (mTLS, C4)");
         }
         return new BrokerClient(broker.url(), tracing.wrap(tls.clientFor(broker.tlsName(), broker.timeout()), OutboundTracing.BROKER),
-                tokens, gatewayJson, broker.timeout());
+                tokens, gatewayJson, broker.timeout(), broker.confirmedContractsVersion());
     }
 
     @Bean
@@ -537,8 +559,16 @@ public class GatewayConfiguration {
     }
 
     @Bean
-    ServerLinks serverLinks(AddressPolicy addresses, ServerTls serverTls, InternalTokenIssuer tokens, JsonMapper gatewayJson) {
-        return new ServerLinks(addresses, serverTls, tokens, gatewayJson);
+    IntermediaryTokens intermediaryTokens(AddressPolicy addresses, ServerTls serverTls, JsonMapper gatewayJson, GatewayProperties properties) {
+        String directory = properties.servers().boundSecretsDir();
+        BoundSecrets secrets = new BoundSecrets(directory == null || directory.isBlank() ? null : Path.of(directory), gatewayJson);
+        return new IntermediaryTokens(secrets, addresses, serverTls, gatewayJson);
+    }
+
+    @Bean
+    ServerLinks serverLinks(AddressPolicy addresses, ServerTls serverTls, InternalTokenIssuer tokens, JsonMapper gatewayJson,
+                            IntermediaryTokens intermediaryTokens) {
+        return new ServerLinks(addresses, serverTls, tokens, gatewayJson, intermediaryTokens);
     }
 
     @Bean
@@ -550,14 +580,40 @@ public class GatewayConfiguration {
 
     @Bean
     UpstreamSessions upstreamSessions(GatewayProperties properties, ServerLinks links, PolicyDataPusher policyData,
-                                      InternalTokenIssuer tokens, JsonMapper gatewayJson, Clock clock, OutboundTracing tracing) {
+                                      InternalTokenIssuer tokens, JsonMapper gatewayJson, Clock clock, OutboundTracing tracing,
+                                      RegistryStore store, ForeignConnector foreignConnector) {
         GatewayProperties.Upstream upstream = properties.upstream();
         return new UpstreamSessions(server -> new StreamableHttpClient(server.internalUrl(),
                 tracing.wrap(links.client(server.connection().tlsMode(), server.connection().fingerprint()), OutboundTracing.MCP_SERVER),
                 gatewayJson, upstream.timeout(),
-                upstream.maxResponseBytes(), () -> links.checkAddress(server.internalUrl()).map(refusal -> refusal.message())),
-                policyData::push, tokens, gatewayJson, properties.sessions().upstreamIdleTimeout(), clock, properties.componentId(),
-                properties.version());
+                upstream.maxResponseBytes(), () -> links.checkAddress(server.internalUrl()).map(refusal -> refusal.message()),
+                server.options().jwtHeader(), intermediaryAccess(links, server)),
+                policyData::push, server -> store.config(server.serverId()).filter(ServerConfig::isForeign)
+                        .map(row -> foreignConnector.push(row).kind() == ForeignRegistration.Pushed.Kind.ACCEPTED).orElse(false),
+                tokens, gatewayJson, properties.sessions().upstreamIdleTimeout(), clock, properties.componentId(), properties.version());
+    }
+
+    /** The token of the intermediary of a server for the client of its MCP endpoint; none for a server without an intermediary. */
+    private static IntermediaryAccess intermediaryAccess(ServerLinks links, McpServer server) {
+        if (!server.options().hasIntermediary()) {
+            return IntermediaryAccess.NONE;
+        }
+        IntermediaryTokens tokens = links.intermediaryTokens();
+        return new IntermediaryAccess() {
+            @Override
+            public Optional<String> token() throws UpstreamException {
+                IntermediaryTokens.Token token = tokens.token(server.serverId(), server.options().intermediaryRef(), server.internalUrl());
+                if (!token.present()) {
+                    throw new UpstreamException(UpstreamException.Kind.UNAVAILABLE, "intermediary_token_failed");
+                }
+                return Optional.of(token.value());
+            }
+
+            @Override
+            public void unauthorized(String sentToken, JsonNode body) {
+                tokens.unauthorized(server.serverId(), sentToken, body);
+            }
+        };
     }
 
     @Bean
@@ -664,14 +720,14 @@ public class GatewayConfiguration {
 
     @Bean
     ConfirmationService confirmationService(ConfirmationStore store, BrokerClient broker, AuditLog audit, Clock clock,
-                                            GatewayProperties properties) {
+                                            GatewayProperties properties, pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels levels) {
         java.security.SecureRandom random = new java.security.SecureRandom();
         return new ConfirmationService(store, broker, audit, properties.componentId(), clock,
                 properties.confirmations().pendingLimit(), () -> {
                     byte[] bytes = new byte[16];
                     random.nextBytes(bytes);
                     return "cnf_" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-                });
+                }, levels);
     }
 
     @Bean
@@ -741,9 +797,17 @@ public class GatewayConfiguration {
     }
 
     @Bean
+    ConnectorEndpoint connectorEndpoint(GatewayProperties properties) {
+        GatewayProperties.Connector connector = properties.connector();
+        return ConnectorEndpoint.of(connector.url(), connector.allowPlainHttp(), connector.catalogWait());
+    }
+
+    @Bean
     RegistryStore registryStore(JdbcClient jdbc, JsonMapper gatewayJson, PlatformTransactionManager transactions, ChangeCounter changes,
-                                PolicyDataStore policyData) {
-        return new RegistryStore(jdbc, gatewayJson, transactions, changes, policyData);
+                                PolicyDataStore policyData, ConnectorEndpoint connector) {
+        RegistryStore store = new RegistryStore(jdbc, gatewayJson, transactions, changes, policyData);
+        store.useConnector(connector);
+        return store;
     }
 
     @Bean
@@ -759,27 +823,85 @@ public class GatewayConfiguration {
     @Bean
     RegistryService registryService(ServerRegistry servers, RegistryStore store, ManifestFetcher fetcher, ManifestValidator validator,
                                     DefinitionGuard guard, DefinitionCheck definitionCheck, AuditLog audit, GatewayProperties properties,
-                                    JsonMapper gatewayJson, PolicyService policies) {
+                                    JsonMapper gatewayJson, PolicyService policies, SecuritySettingsService securitySettings) {
         RegistryService registry = new RegistryService(servers, store, validator, fetcher, guard, definitionCheck, audit,
                 properties.componentId(), gatewayJson, policies, properties.registry().policyCheckFailures(),
                 properties.registry().policyCheckMaxAge(), Clock.systemUTC());
+        registry.useSettings(securitySettings::effective);
+        store.reconcileForeignAddresses();
         registry.load();
         return registry;
     }
 
     @Bean
     ServerChecks serverChecks(RegistryStore store, RegistryService registry, ServerLinks links, AuditLog audit, GatewayProperties properties,
-                              Clock clock) {
-        return new ServerChecks(store, registry, links, audit, properties.componentId(), clock, properties.servers().manifestPullInterval(),
-                properties.servers().loopPoll());
+                              Clock clock, ForeignConnector foreignConnector, ServerTls serverTls) {
+        ServerChecks checks = new ServerChecks(store, registry, links, audit, properties.componentId(), clock,
+                properties.servers().manifestPullInterval(), properties.servers().loopPoll());
+        checks.useConnector(foreignConnector, serverTls.trustDigest());
+        return checks;
+    }
+
+    /** The addresses of the gateway and of the connector: a foreign server must not be at either, and the connector is told so. */
+    private static java.util.function.Supplier<java.util.List<String>> ownAddresses(AddressPolicy addresses, ConnectorEndpoint endpoint, GatewayProperties properties) {
+        return () -> {
+            java.util.List<String> own = new java.util.ArrayList<>();
+            if (endpoint.configured()) {
+                own.addAll(addresses.literalsOf(ServerLinks.hostOf(endpoint.base())));
+            }
+            own.addAll(addresses.literalsOf(ServerLinks.hostOf(properties.publicUrl())));
+            return own.stream().distinct().toList();
+        };
+    }
+
+    @Bean
+    ForeignConnector foreignConnector(ServerLinks links, RegistryStore store, ConnectorEndpoint endpoint, IntermediaryTokens intermediaryTokens,
+                                      AddressPolicy addresses, GatewayProperties properties, Clock clock, JsonMapper gatewayJson) {
+        return new ForeignConnector(links, store, endpoint, intermediaryTokens.secrets(), addresses, ownAddresses(addresses, endpoint, properties), clock,
+                gatewayJson);
+    }
+
+    @Bean
+    ForeignServerAdmin foreignServerAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ServerAdmin servers,
+                                          ForeignConnector foreignConnector, ConnectorEndpoint endpoint, AddressPolicy addresses, ServerTls serverTls,
+                                          BrokerClient broker, IntermediaryTokens intermediaryTokens, ManifestValidator validator,
+                                          PolicyService policies, AuditLog audit, GatewayProperties properties, JsonMapper gatewayJson, Clock clock,
+                                          UpstreamSessions upstream) {
+        ForeignServerAdmin.Broker systems = (system, requestId) -> {
+            try {
+                for (tools.jackson.databind.JsonNode entry : broker.systems(requestId)) {
+                    if (system.equals(entry.path("system").asString(null))) {
+                        java.util.Set<String> types = new java.util.LinkedHashSet<>();
+                        entry.path("supportedTypes").forEach(type -> types.add(type.asString()));
+                        return types;
+                    }
+                }
+                return null;
+            } catch (java.io.IOException e) {
+                throw new ForeignServerAdmin.BrokerUnavailable(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ForeignServerAdmin.BrokerUnavailable(e);
+            }
+        };
+        ForeignServerAdmin admin = new ForeignServerAdmin(store, registry, checks, servers, foreignConnector, endpoint, addresses,
+                ownAddresses(addresses, endpoint, properties), serverTls.trustDigest(), systems, intermediaryTokens.secrets(), validator, policies,
+                audit, properties.componentId(), gatewayJson, clock, upstream::forgetServer);
+        servers.useForeign(admin);
+        return admin;
+    }
+
+    @Bean
+    ForeignServerController foreignServerController(ForeignServerAdmin foreignServers, ServerAdmin servers, JsonMapper gatewayJson, FreshMfa mfa) {
+        return new ForeignServerController(foreignServers, servers, gatewayJson, mfa);
     }
 
     @Bean
     ServerAdmin serverAdmin(RegistryStore store, RegistryService registry, ServerChecks checks, ManifestValidator validator,
                             AddressPolicy addresses, PolicyService policies, AuditLog audit, GatewayProperties properties,
-                            JsonMapper gatewayJson, Clock clock, UpstreamSessions upstream) {
+                            JsonMapper gatewayJson, Clock clock, UpstreamSessions upstream, IntermediaryTokens intermediaryTokens) {
         return new ServerAdmin(store, registry, checks, validator, addresses, policies, audit, properties.componentId(), gatewayJson, clock,
-                properties.servers().refreshInterval(), upstream::forgetServer);
+                properties.servers().refreshInterval(), upstream::forgetServer, intermediaryTokens);
     }
 
     @Bean
@@ -787,9 +909,49 @@ public class GatewayConfiguration {
         return new ServerController(servers, gatewayJson, mfa);
     }
 
+    /** The settings are asked for at the first check: they need the database, and the start-up checks (the key loader) come first. */
     @Bean
-    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit) {
-        return new FreshMfa(properties.admin().mfaAcrValues(), properties.admin().mfaAmrValues(), clock, audit, properties.componentId());
+    FreshMfa freshMfa(GatewayProperties properties, Clock clock, AuditLog audit, ObjectProvider<SecuritySettingsService> securitySettings) {
+        return new FreshMfa(properties.admin().mfaAcrValues(), properties.admin().mfaAmrValues(), clock, audit, properties.componentId(),
+                () -> securitySettings.getObject().effective());
+    }
+
+    /** The bounds the operator fixed; a value the gateway cannot accept stops the start. The freshness check may be off only in dev mode (both consents). */
+    @Bean
+    OperatorSettings operatorSettings(GatewayProperties properties, org.springframework.core.env.Environment environment) {
+        return OperatorSettings.fromEnvironment(environment, properties.internalJwt().allowTestKeys());
+    }
+
+    @Bean
+    SecuritySettingsStore securitySettingsStore(JdbcClient jdbc, JsonMapper gatewayJson) {
+        return new SecuritySettingsStore(jdbc, gatewayJson);
+    }
+
+    /** At start a stored value outside the bounds of the moment is written back inside them; of several instances only one writes and audits it. */
+    @Bean
+    SecuritySettingsService securitySettingsService(SecuritySettingsStore store, OperatorSettings operator, JsonMapper gatewayJson, AuditLog audit,
+                                                    GatewayProperties properties) {
+        SecuritySettingsService service = new SecuritySettingsService(store, operator, gatewayJson, audit, properties.componentId());
+        service.clampStoredSettings();
+        return service;
+    }
+
+    @Bean
+    SecuritySettingsController securitySettingsController(SecuritySettingsService securitySettings, JsonMapper gatewayJson,
+                                                          @Qualifier("requestJson") JsonMapper requestJson, FreshMfa mfa) {
+        return new SecuritySettingsController(securitySettings, gatewayJson, requestJson, mfa);
+    }
+
+    /** The marks of tools that always need a code; the rule that decides a call asks {@link AlwaysConfirmMarks#isMarked}. */
+    @Bean
+    AlwaysConfirmMarks alwaysConfirmMarks(JdbcClient jdbc, GatewayProperties properties) {
+        return new AlwaysConfirmMarks(jdbc, properties.mcp().killSwitchCacheTtl(), System::nanoTime);
+    }
+
+    @Bean
+    AlwaysConfirmController alwaysConfirmController(AlwaysConfirmMarks marks, RegistryService registry, AuditLog audit, GatewayProperties properties,
+                                                    JsonMapper gatewayJson, FreshMfa mfa) {
+        return new AlwaysConfirmController(marks, registry, audit, properties.componentId(), gatewayJson, mfa);
     }
 
     @Bean
@@ -808,7 +970,8 @@ public class GatewayConfiguration {
     }
 
     @Bean
-    RegistryController registryController(RegistryService registry, ServerRegistry servers, JsonMapper gatewayJson, FreshMfa mfa) {
-        return new RegistryController(registry, servers, gatewayJson, mfa);
+    RegistryController registryController(RegistryService registry, ServerRegistry servers, JsonMapper gatewayJson, FreshMfa mfa,
+                                          AlwaysConfirmMarks marks) {
+        return new RegistryController(registry, servers, gatewayJson, mfa, marks);
     }
 }

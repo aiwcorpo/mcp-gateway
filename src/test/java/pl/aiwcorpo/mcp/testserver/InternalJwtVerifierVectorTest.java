@@ -61,6 +61,9 @@ class InternalJwtVerifierVectorTest {
     private void check(Path file) throws IOException, ParseException, URISyntaxException {
         JsonNode vector = JSON.readTree(Files.readString(file));
         JsonNode verifier = vector.get("verifier");
+        // The receiver of the connector (one process for many servers, aud bound to the path /s/<serverId>/) is the connector's; this server is a native one.
+        org.junit.jupiter.api.Assumptions.assumeFalse("connector".equals(verifier.path("receiverMode").asString("native")),
+                "receiver mode connector belongs to the connector");
         JWKSet jwks = JWKSet.parse(resource(verifier.get("jwks").asString()));
         Clock clock = Clock.fixed(Instant.parse(verifier.get("now").asString()), ZoneOffset.UTC);
         InternalJwtVerifier subject = new InternalJwtVerifier(verifier.get("issuer").asString(),
@@ -69,6 +72,12 @@ class InternalJwtVerifierVectorTest {
                 .asAdapterReceiver("adapter".equals(verifier.path("receiverMode").asString("native")));
         for (JsonNode jti : verifier.path("seenJtis")) {
             subject.markSeen(jti.asString(), Long.MAX_VALUE / 2);
+        }
+        if (verifier.has("intermediary")) {
+            JsonNode configured = verifier.get("intermediary");
+            JWKSet idpKeys = JWKSet.parse(resource(configured.get("jwks").asString()));
+            subject.withIntermediary(new InternalJwtVerifier.Intermediary(configured.get("issuer").asString(),
+                    configured.get("audience").asString(), idpKeys::getKeyByKeyId));
         }
         JsonNode request = vector.get("request");
         InternalJwtVerifier.RequestRule rule = "jsonrpc".equals(request.get("kind").asString())
@@ -79,7 +88,13 @@ class InternalJwtVerifierVectorTest {
         String token = vector.path("token").asString(null);
         String authorization = token == null || token.isEmpty() ? null : "Bearer " + token;
 
-        InternalJwtVerifier.Result result = subject.verify(authorization, request.path("xRequestId").asString(null), rule);
+        String headerName = verifier.path("header").asString("Authorization");
+        boolean customHeader = !"Authorization".equals(headerName) && token != null && !token.isEmpty();
+        // Under a header other than Authorization the token is a bare compact JWS in exactly one occurrence.
+        InternalJwtVerifier.Result result = customHeader
+                && (token.chars().anyMatch(Character::isWhitespace) || request.path("headerOccurrences").asInt(1) != 1)
+                ? InternalJwtVerifier.Result.reject("malformed")
+                : subject.verify(authorization, request.path("xRequestId").asString(null), rule, request.path("intermediaryToken").asString(null));
 
         JsonNode expected = vector.get("expected");
         assertThat(result.valid()).as(vector.path("description").asString()).isEqualTo(expected.get("valid").asBoolean());

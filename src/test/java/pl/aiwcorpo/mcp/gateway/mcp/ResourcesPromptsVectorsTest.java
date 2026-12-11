@@ -57,9 +57,16 @@ class ResourcesPromptsVectorsTest {
     @TestFactory
     List<DynamicTest> resourceUris() {
         List<Vectors.Vector> vectors = Vectors.of("resource-uri");
-        assertThat(vectors).hasSize(21);
+        assertThat(vectors).hasSize(41);
         List<DynamicTest> tests = new ArrayList<>();
+        int connectorValueChecks = 0;
         for (Vectors.Vector vector : vectors) {
+            // The check of the value of a template variable at run time is made by the connector, which reads the foreign server; the
+            // gateway matches the URI against the templates of the approved manifest only.
+            if ("adapter-value".equals(vector.document().path("kind").asString())) {
+                connectorValueChecks++;
+                continue;
+            }
             JsonNode input = vector.document().path("input");
             JsonNode expected = vector.document().path("expected");
             tests.add(DynamicTest.dynamicTest(vector.name(), () -> {
@@ -83,6 +90,8 @@ class ResourcesPromptsVectorsTest {
                 }
             }));
         }
+        assertThat(connectorValueChecks).isEqualTo(20);
+        assertThat(tests).hasSize(21);
         return tests;
     }
 
@@ -220,7 +229,8 @@ class ResourcesPromptsVectorsTest {
                     () -> state.path("definitionMatches").asBoolean(true),
                     () -> input.path("serverAvailable").asBoolean(true),
                     () -> true,
-                    () -> true,
+                    // The gateway no longer judges an agent itself; the broker's 403 principal_not_eligible ends at the same step and bytes.
+                    () -> !template || !"principal_not_eligible".equals(credential.path("brokerRefusal").asString(null)),
                     () -> !template || !credential.path("required").asBoolean(false) || credential.path("connected").asBoolean(false));
         }
         if (verdict.passes()) {

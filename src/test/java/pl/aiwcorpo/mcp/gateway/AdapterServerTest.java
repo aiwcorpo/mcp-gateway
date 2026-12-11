@@ -111,48 +111,24 @@ class AdapterServerTest extends GatewayTestBase {
     }
 
     @Test
-    void theAdapterModeIsDerivedFromTheFirstManifestAndNeverChanges(CapturedOutput output) throws Exception {
+    void aManifestOfAnAdapterIsNotRegisteredByItsAddress(CapturedOutput output) throws Exception {
         TestMcpServer adapter = env.startAdapterServer("mcp-adapted");
-        TestMcpServer plain = env.startServer("mcp-adapted");
         try {
             HttpResponse<String> added = adminCall("POST", "/admin/v1/servers", "{\"internalUrl\":\"https://127.0.0.1:" + adapter.port() + "/mcp\"}");
-            assertThat(added.statusCode()).as(added.body()).isEqualTo(201);
-            JsonNode server = JSON.readTree(added.body());
-            assertThat(server.path("adapter").asBoolean()).as("the first manifest says source adapter").isTrue();
-            assertThat(Contracts.gatewayAdminErrors("ServerConfig", server)).isEmpty();
-            JsonNode view = null;
-            for (JsonNode candidate : JSON.readTree(asAdmin("GET", "/admin/v1/registry/servers", null).body())) {
-                if ("mcp-adapted".equals(candidate.path("serverId").asString())) {
-                    view = candidate;
-                }
-            }
-            assertThat(view).isNotNull();
-            assertThat(Contracts.gatewayAdminErrors("RegistryServer", view)).isEmpty();
-            for (JsonNode tool : view.path("tools")) {
-                assertThat(tool.path("status").asString()).isEqualTo("pending_approval");
-                assertThat(tool.path("source").asString()).isEqualTo("adapter");
-                assertThat(tool.path("change").asString()).isEqualTo("new");
-                assertThat(tool.has("risk") || tool.has("action") || tool.has("classifiedBy")).as("nothing is classified by a pull").isFalse();
-            }
-            assertThat(events(output, "admin_change", "definition_submitted").stream().filter(e -> "mcp-adapted".equals(e.path("server").asString())))
-                    .hasSize(view.path("tools").size());
 
-            // The same address later serves a manifest of a starter server: refused, the registry keeps what it has.
-            adapter.serveManifest(plain.manifest());
-            HttpResponse<String> mismatch = adminCall("POST", "/admin/v1/servers/mcp-adapted/refresh", null);
-            assertThat(mismatch.statusCode()).isEqualTo(200);
-            assertThat(JSON.readTree(mismatch.body()).path("status").asString()).isEqualTo("manifest_invalid");
-            assertThat(JSON.readTree(mismatch.body()).path("lastError").asString()).isEqualTo("manifest_invalid");
-            assertThat(JSON.readTree(mismatch.body()).path("adapter").asBoolean()).isTrue();
-            assertThat(events(output, "admin_change", "adapter_source_mismatch")).isNotEmpty();
+            assertThat(added.statusCode()).as(added.body()).isEqualTo(422);
+            JsonNode refusal = JSON.readTree(added.body());
+            assertThat(refusal.path("reason").asString()).isEqualTo("manifest_invalid");
+            assertThat(refusal.path("manifestReason").asString()).isEqualTo("adapter_requires_foreign_registration");
+            assertThat(Contracts.gatewayAdminErrors("ServerRejected", refusal)).isEmpty();
+            assertThat(asAdmin("GET", "/admin/v1/servers/mcp-adapted", null).statusCode()).as("nothing was created").isEqualTo(404);
+            assertThat(events(output, "admin_change", "manifest_invalid")).isNotEmpty();
         } finally {
-            adminCall("DELETE", "/admin/v1/servers/mcp-adapted", null);
             adapter.close();
-            plain.close();
         }
     }
 
-    /** The {@code add-derives-*} vectors of adapter-registry/: the mode of a server comes from the first manifest it serves. */
+    /** The {@code add-derives-*} vectors of adapter-registry/: an adapter manifest is refused at the add, any other server is not an adapter. */
     @org.junit.jupiter.api.TestFactory
     List<org.junit.jupiter.api.DynamicTest> theAddVectors() {
         List<org.junit.jupiter.api.DynamicTest> tests = new ArrayList<>();
@@ -176,6 +152,11 @@ class AdapterServerTest extends GatewayTestBase {
 
                     HttpResponse<String> added = adminCall("POST", "/admin/v1/servers", "{\"internalUrl\":\"https://127.0.0.1:" + server.port() + "/mcp\"}");
 
+                    if (adapter) {
+                        assertThat(added.statusCode()).as("an adapter manifest is refused at the add: " + added.body()).isEqualTo(422);
+                        assertThat(JSON.readTree(added.body()).path("manifestReason").asString()).isEqualTo("adapter_requires_foreign_registration");
+                        return;
+                    }
                     assertThat(added.statusCode()).as(added.body()).isEqualTo(201);
                     assertThat(JSON.readTree(added.body()).path("adapter").asBoolean()).isEqualTo(expected.path("adapter").asBoolean());
                     List<String> pending = new ArrayList<>();

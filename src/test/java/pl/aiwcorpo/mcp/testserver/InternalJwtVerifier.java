@@ -107,6 +107,11 @@ public final class InternalJwtVerifier {
     private final Clock clock;
     private final Map<String, Long> seenJtis = new ConcurrentHashMap<>();
     private volatile boolean adapterReceiver;
+    private volatile Intermediary intermediary;
+
+    /** The optional token of an intermediary: where its keys come from, who issued it and the audience it must name. */
+    public record Intermediary(String issuer, String audience, KeySource keys) {
+    }
 
     public InternalJwtVerifier(String issuer, String audience, boolean allowTestKeys, KeySource keys, Clock clock) {
         this(issuer, audience, allowTestKeys, false, keys, clock);
@@ -132,6 +137,12 @@ public final class InternalJwtVerifier {
         return this;
     }
 
+    /** With an intermediary configured, every request must carry its token as well; it is judged after the internal JWT. */
+    public InternalJwtVerifier withIntermediary(Intermediary configured) {
+        this.intermediary = configured;
+        return this;
+    }
+
     private static boolean pairFits(String risk, String action) {
         return switch (risk) {
             case "READ_ONLY" -> "read".equals(action);
@@ -147,6 +158,10 @@ public final class InternalJwtVerifier {
     }
 
     public Result verify(String authorization, String requestIdHeader, RequestRule rule) {
+        return verify(authorization, requestIdHeader, rule, null);
+    }
+
+    public Result verify(String authorization, String requestIdHeader, RequestRule rule, String intermediaryToken) {
         if (rule.open()) {
             return new Result(null, Map.of());
         }
@@ -156,13 +171,13 @@ public final class InternalJwtVerifier {
         String token = authorization.substring(7).trim();
         String[] parts = token.split("\\.", -1);
         if (parts.length != 3) {
-            return Result.reject("malformed_token");
+            return Result.reject("malformed");
         }
         JsonNode header;
         try {
             header = JSON.readTree(Base64.getUrlDecoder().decode(parts[0]));
         } catch (RuntimeException e) {
-            return Result.reject("malformed_token");
+            return Result.reject("malformed");
         }
         if (!"ES256".equals(header.path("alg").asString(null))) {
             return Result.reject("alg_not_allowed");
@@ -204,6 +219,13 @@ public final class InternalJwtVerifier {
                 return Result.reject("invalid_claims");
             }
         }
+        if (claims.has("prompt")) {
+            // Only the broker takes a prompt claim (resolve for a prompts/get of a foreign server), and then as the only one of the three.
+            boolean brokerResolve = rule.toolRule() == ToolRule.TOOL_OR_RESOURCE;
+            if (!brokerResolve || claims.has("tool") || claims.has("resource")) {
+                return Result.reject("invalid_claims");
+            }
+        }
         if (!issuer.equals(claims.path("iss").asString())) {
             return Result.reject("wrong_issuer");
         }
@@ -240,7 +262,7 @@ public final class InternalJwtVerifier {
         }
         switch (rule.toolRule()) {
             case TOOL_OR_RESOURCE -> {
-                if (tool == null && resource == null) {
+                if (tool == null && resource == null && !claims.has("prompt")) {
                     return Result.reject("tool_missing");
                 }
             }
@@ -271,8 +293,36 @@ public final class InternalJwtVerifier {
         if (seenJtis.putIfAbsent(jti, exp) != null) {
             return Result.reject("replayed_jti");
         }
+        Intermediary configured = intermediary;
+        if (configured != null) {
+            if (intermediaryToken == null || intermediaryToken.isEmpty()) {
+                return Result.reject("intermediary_token_missing");
+            }
+            if (!intermediaryTokenValid(configured, intermediaryToken, now)) {
+                return Result.reject("intermediary_token_invalid");
+            }
+        }
         @SuppressWarnings("unchecked")
         Map<String, Object> claimMap = JSON.convertValue(claims, Map.class);
         return new Result(null, claimMap);
+    }
+
+    private static boolean intermediaryTokenValid(Intermediary configured, String token, long now) {
+        try {
+            SignedJWT jwt = SignedJWT.parse(token);
+            if (!(configured.keys().find(jwt.getHeader().getKeyID()) instanceof ECKey key)
+                    || !jwt.verify(new ECDSAVerifier(key.toECPublicKey()))) {
+                return false;
+            }
+            com.nimbusds.jwt.JWTClaimsSet claims = jwt.getJWTClaimsSet();
+            if (!configured.issuer().equals(claims.getIssuer()) || !claims.getAudience().contains(configured.audience())
+                    || claims.getExpirationTime() == null || now > claims.getExpirationTime().toInstant().getEpochSecond() + CLOCK_SKEW_SECONDS) {
+                return false;
+            }
+            return claims.getNotBeforeTime() == null
+                    || claims.getNotBeforeTime().toInstant().getEpochSecond() <= now + CLOCK_SKEW_SECONDS;
+        } catch (ParseException | JOSEException | RuntimeException e) {
+            return false;
+        }
     }
 }

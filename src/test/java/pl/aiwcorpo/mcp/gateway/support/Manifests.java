@@ -186,6 +186,18 @@ public final class Manifests {
         return put(manifest, "prompts", "prompt", name, definition, extra);
     }
 
+    /** A prompt of a foreign server: the definition and the rules of the arguments, no messages, hashed as an adapterPrompt. */
+    public static ObjectNode addAdapterPrompt(ObjectNode manifest, String name, String description) {
+        ObjectNode definition = JSON.createObjectNode();
+        definition.put("name", name);
+        definition.put("title", name);
+        definition.put("description", description);
+        definition.putArray("arguments").addObject().put("name", "title").put("required", true);
+        ObjectNode extra = JSON.createObjectNode();
+        extra.putArray("argumentRules").addObject().put("name", "title").put("maxLength", 256).put("pattern", "^[^<>{}]{1,256}$");
+        return put(manifest, "prompts", "adapterPrompt", name, definition, extra);
+    }
+
     private static ObjectNode put(ObjectNode manifest, String field, String kind, String name, ObjectNode definition, ObjectNode extra) {
         ObjectNode entry = JSON.createObjectNode();
         entry.put("name", name);

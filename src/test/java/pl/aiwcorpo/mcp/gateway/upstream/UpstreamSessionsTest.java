@@ -163,6 +163,34 @@ class UpstreamSessionsTest {
         assertThat(requests.get()).as("only the initialize").isEqualTo(1);
     }
 
+    @Test
+    void anAgentIsNotSentToAServerThatIsOlderThan8AndAPersonIs() throws Exception {
+        AtomicInteger posts = new AtomicInteger();
+        start(exchange -> {
+            posts.incrementAndGet();
+            answer(exchange, "s-1");
+        });
+        UpstreamSessions sessions = sessions(Duration.ofSeconds(1));
+        GatewayUser agent = new GatewayUser("sa-1", "service-account-agent-reports", "agent-reports", List.of(), "raw",
+                new GatewayUser.Agent("agent-reports", "owner-1"));
+
+        for (String version : new String[] {null, "7.9.9", "8.0.0-rc.1", "8"}) {
+            assertThatThrownBy(() -> sessions.call(server("mcp-jira", version), CONVERSATION, agent, "r-1", toolsCall(), "get_issue", null, true))
+                    .isInstanceOfSatisfying(UpstreamException.class, e -> {
+                        assertThat(e.kind()).isEqualTo(UpstreamException.Kind.UNAVAILABLE);
+                        assertThat(e.reason()).isEqualTo("contracts_version_unsupported");
+                    });
+        }
+        assertThat(posts).as("not a single request reached the server").hasValue(0);
+        assertThat(sessions.size()).isZero();
+
+        sessions.call(server("mcp-jira", null), CONVERSATION, ALICE, "r-2", toolsCall(), "get_issue", null, true);
+        assertThat(posts.get()).as("a person reaches a server that names no version").isGreaterThan(0);
+        int afterPerson = posts.get();
+        sessions.call(server("mcp-wiki", "8.0.0"), "l|sa-1|c-1|/mcp", agent, "r-3", toolsCall(), "get_issue", null, true);
+        assertThat(posts.get()).as("an agent reaches a server of 8.0.0").isGreaterThan(afterPerson);
+    }
+
     private static void pause(long millis) {
         try {
             Thread.sleep(millis);
@@ -222,8 +250,14 @@ class UpstreamSessionsTest {
     }
 
     private McpServer server(String serverId) {
+        return server(serverId, "8.0.0");
+    }
+
+    private McpServer server(String serverId, String contractsVersion) {
         return new McpServer(serverId, serverId.substring(4), URI.create("http://127.0.0.1:" + http.getAddress().getPort() + "/mcp"), "1.0.0",
-                true, new CredentialPolicy(false, Set.of(), List.of(), false, null), Map.of());
+                true, new CredentialPolicy(false, Set.of(), List.of(), false, null), Map.of(), false,
+                new pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection("ca", null, null, null, List.of(), null, null, null),
+                new pl.aiwcorpo.mcp.gateway.server.Primitives(Map.of(), Map.of(), contractsVersion, true, Map.of()));
     }
 
     private static ObjectNode toolsCall() {

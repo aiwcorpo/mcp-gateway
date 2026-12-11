@@ -35,12 +35,15 @@ import pl.aiwcorpo.mcp.gateway.authz.ToolDecision;
 import pl.aiwcorpo.mcp.gateway.broker.Credential;
 import pl.aiwcorpo.mcp.gateway.broker.CredentialService;
 import pl.aiwcorpo.mcp.gateway.broker.Resolution;
+import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationLevels;
+import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationPolicy;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationRules;
 import pl.aiwcorpo.mcp.gateway.confirm.ConfirmationService;
 import pl.aiwcorpo.mcp.gateway.confirm.OperationDescription;
 import pl.aiwcorpo.mcp.gateway.confirm.PendingCall;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
 import pl.aiwcorpo.mcp.gateway.killswitch.KillSwitches;
+import pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion;
 import pl.aiwcorpo.mcp.gateway.primitive.LinkBlocks;
 import pl.aiwcorpo.mcp.gateway.ratelimit.EndpointAuditThrottle;
 import pl.aiwcorpo.mcp.gateway.ratelimit.RateLimitAuditThrottle;
@@ -236,11 +239,12 @@ public class McpGatewayService {
             }
             after = opened.get();
         }
+        ConfirmationLevels.Rule codeRule = confirmations.levels().forUser(ctx.user());
         List<ToolsPage.Entry<ObjectNode>> entries = new ArrayList<>();
         Map<McpServer, Future<List<ToolsPage.Entry<ObjectNode>>>> reads = new LinkedHashMap<>();
         for (McpServer server : serversOf(ctx)) {
             if (touches(ctx.filter(), server)) {
-                reads.put(server, listReaders.submit(() -> listFrom(ctx, server)));
+                reads.put(server, listReaders.submit(() -> listFrom(ctx, server, codeRule)));
             }
         }
         long deadline = System.nanoTime() + toolsListTimeout.toNanos();
@@ -279,8 +283,12 @@ public class McpGatewayService {
                 && !filter.exclude().map(excluded -> excluded.contains(server.system())).orElse(false);
     }
 
-    private List<ToolsPage.Entry<ObjectNode>> listFrom(CallContext ctx, McpServer server) throws RpcFailure {
+    private List<ToolsPage.Entry<ObjectNode>> listFrom(CallContext ctx, McpServer server, ConfirmationLevels.Rule codeRule) throws RpcFailure {
         List<ToolsPage.Entry<ObjectNode>> out = new ArrayList<>();
+        if (ctx.user().isAgent() && !ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())) {
+            // The read would be refused by the sessions (pty cannot be sent), and a person waiting on the same read would fail with it.
+            return out;
+        }
         List<ToolDefinition> inScope = server.tools().values().stream().filter(t -> throughEndpoint(ctx, server, t)).toList();
         // Cedar is asked once per tool that is switched on at all, all of them side by side: this is what a long list costs most.
         List<ToolDefinition> switchedOn = inScope.stream().filter(t -> enabled(server, t)).toList();
@@ -299,7 +307,8 @@ public class McpGatewayService {
         for (ToolDefinition definition : inScope) {
             Verdict verdict = reading.verdicts().getOrDefault(definition.name(), Verdict.NOT_SERVED);
             if (ListedTools.listed(candidate(server, definition, verdict != Verdict.NOT_SERVED, verdict == Verdict.INTACT, allowed))) {
-                out.add(new ToolsPage.Entry<>(server.qualifiedName(definition), listed(server, definition, definition.definition())));
+                boolean code = codeRule.of(server.serverId(), definition.name(), definition.risk().name()).required();
+                out.add(new ToolsPage.Entry<>(server.qualifiedName(definition), listed(server, definition, definition.definition(), code)));
             }
         }
         return out;
@@ -316,10 +325,11 @@ public class McpGatewayService {
                 allowed.getOrDefault(tool.name(), false));
     }
 
-    private ObjectNode listed(McpServer server, ToolDefinition definition, JsonNode source) {
+    /** {@code code}: the confirmation level of the caller asks for a code for this tool, so the schema gets the field. */
+    private ObjectNode listed(McpServer server, ToolDefinition definition, JsonNode source, boolean code) {
         ObjectNode copy = (ObjectNode) source.deepCopy();
         copy.put("name", server.qualifiedName(definition));
-        if (definition.requiresConfirmation()) {
+        if (code) {
             addConfirmationCode(copy);
         }
         return copy;
@@ -429,10 +439,11 @@ public class McpGatewayService {
                 }
             }
             McpServer current = registry.find(server.serverId()).orElse(server);
-            Map<String, Verdict> observed = registryService.observe(current, live, upstream.serverVersion(server.serverId()));
+            // The policies are looked at first: a text change that arrives with other policies must not be approved by the gateway.
+            RegistryService.PoliciesVerdict onPolicies = registryService.observePolicies(current);
+            Map<String, Verdict> observed = registryService.observe(current, live, upstream.serverVersion(server.serverId()), onPolicies);
             // The policies a server evaluates with are part of what was approved: a server that presents others is blocked as a whole.
             Map<String, Verdict> verdicts = observed;
-            RegistryService.PoliciesVerdict onPolicies = registryService.observePolicies(current);
             if (onPolicies == RegistryService.PoliciesVerdict.CHANGED || onPolicies == RegistryService.PoliciesVerdict.UNVERIFIED) {
                 verdicts = new LinkedHashMap<>();
                 for (String name : current.tools().keySet()) {
@@ -564,16 +575,20 @@ public class McpGatewayService {
                     unavailable ? errors.error("upstream_unavailable", "The policy service is unavailable. Try again later.")
                             : errors.error("internal_error", "The call could not be completed."));
         }
+        ConfirmationPolicy.Requirement codeRule = confirmations.levels().requirement(ctx.user(), server.serverId(), tool.name(),
+                tool.risk().name());
         CallState state = new CallState();
-        state.keepCredential = !tool.requiresConfirmation() || arguments.has("confirmation_code");
+        state.keepCredential = !codeRule.required() || arguments.has("confirmation_code");
         state.forbidden = !mayCall && "policy_forbid".equals(toolLevel.reason());
         state.aboveMaxRisk = !mayCall && AgentCeilingAuthorizer.MAX_RISK.equals(toolLevel.reason());
         CallOrder.Verdict verdict = CallOrder.decide(mayCall, throughEndpoint(ctx, server, tool),
                 () -> killSwitches.status(server.serverId(), tool.name()),
                 () -> server.enabled() && !tool.disabled(),
+                () -> !ctx.user().isAgent() || (ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())
+                        && (!server.credential().required() || credentials.brokerAcceptsNewClaims())),
                 () -> readDefinitions(ctx, server, tool, state),
                 () -> state.definition == null || state.definition == Verdict.INTACT,
-                // An agent has no authenticator to confirm with (CC-261), and until pty is emitted it must not reach the broker at all.
+                // An agent has no authenticator to confirm with.
                 () -> AgentCeilingAuthorizer.eligible(ctx.user(), server, tool),
                 () -> resolveCredential(ctx, server, tool, state));
         if (!verdict.passes()) {
@@ -611,13 +626,18 @@ public class McpGatewayService {
         decisionEvent(ctx, server, tool, "allow", null, null);
 
         String callKey = null;
-        if (tool.requiresConfirmation()) {
+        if (codeRule.required()) {
             Confirmed confirmed = confirm(ctx, server, tool, arguments, started, argsLength);
             if (confirmed.refusal() != null) {
                 return confirmed.refusal();
             }
             callKey = confirmed.confirmationId();
             arguments = confirmed.arguments();
+        } else if (codeRule.auditReason() != null && arguments.has("confirmation_code")) {
+            // A client that listed the tools before the level changed may still send a code; it is no argument of the server's tool.
+            ObjectNode withoutCode = ((ObjectNode) arguments).deepCopy();
+            withoutCode.remove("confirmation_code");
+            arguments = withoutCode;
         }
 
         ObjectNode request = request("tools/call");
@@ -641,27 +661,30 @@ public class McpGatewayService {
             String code = e.kind() == UpstreamException.Kind.UNAVAILABLE ? "upstream_unavailable" : "internal_error";
             String message = e.kind() == UpstreamException.Kind.UNAVAILABLE
                     ? "The MCP server is unavailable. Try again later." : "The call could not be completed.";
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null, errors.error(code, message));
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow",
+                    e.reason() != null ? e.reason() : codeRule.auditReason(), null, errors.error(code, message));
         } catch (RuntimeException e) {
             // Only the class: JDK messages can quote header values, i.e. the credential.
             log.error("tools/call rid={} to {} failed: {}", ctx.requestId(), server.serverId(), e.getClass().getName());
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null,
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), null,
                     errors.error("internal_error", "The call could not be completed."));
         }
         if (response.has("error")) {
             JsonNode error = response.get("error");
-            finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, "internal_error", null);
+            finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), "internal_error", null);
             int code = error.path("code").isInt() ? error.path("code").asInt() : -32603;
             throw new RpcFailure(code, safeMessage(code), 200);
         }
         JsonNode result = response.path("result");
         if (!result.isObject()) {
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null,
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), null,
                     errors.error("internal_error", "The call could not be completed."));
         }
         ObjectNode shaped = withGatewayLinks(server, (ObjectNode) result);
         boolean linksRemoved = removeForeignLinks(server, shaped);
-        return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", linksRemoved ? LinkBlocks.REFUSED : null, null, shaped);
+        // The event has one reason: removed links are a security finding and take the slot from confirmation_not_required.
+        return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow",
+                linksRemoved ? LinkBlocks.REFUSED : codeRule.auditReason(), null, shaped);
     }
 
     /**
@@ -757,6 +780,12 @@ public class McpGatewayService {
             count(server, tool, "denied", "not_found_or_denied", System.nanoTime() - started);
             return errors.error("not_found_or_denied", ToolErrors.NOT_FOUND_OR_DENIED_MESSAGE);
         }
+        if ("credential_required".equals(reason) && ctx.user().isAgent()) {
+            // An agent cannot connect an account in the portal, so it is not sent there (the broker gave it nothing to use).
+            decisionEvent(ctx, server, tool, "deny", "principal_not_eligible", "access_denied");
+            return finish(ctx, server, tool, null, started, argsLength, "deny", "principal_not_eligible", null,
+                    errors.error("access_denied", "This agent may not call this tool."));
+        }
         if ("credential_required".equals(reason)) {
             decisionEvent(ctx, server, tool, "allow", null, null);
             Resolution.Required required = (Resolution.Required) state.resolution;
@@ -793,8 +822,9 @@ public class McpGatewayService {
                         errors.error("upstream_unavailable", "The credential service is unavailable. Try again later."));
             }
             case Resolution.Denied denied -> {
-                // The IdP refused the exchange: the user may not use this system. The answer names no group (CC-157). The gateway
-                // let the call through, the IdP refused: tool_call allow with outcome denied (CC-165).
+                // The broker refused: the IdP did not exchange the token, or the principal is an agent the system is not for
+                // (principal_not_eligible). The answer names no group (CC-157). The gateway let the call through, the broker
+                // refused: tool_call allow with outcome denied (CC-165).
                 decisionEvent(ctx, server, tool, "allow", null, null);
                 resolveEvent(ctx, server, tool, denied.reason(), "denied", "access_denied", null);
                 return finishDenied(null, ctx, server, tool, started, argsLength, denied.reason(),

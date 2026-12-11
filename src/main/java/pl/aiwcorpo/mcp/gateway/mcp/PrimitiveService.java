@@ -491,7 +491,7 @@ public final class PrimitiveService {
                 () -> !state.unreadable,
                 () -> ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())
                         && (!needsCredential || ContractsVersion.supportsNewClaims(brokerContractsVersion)),
-                () -> !ctx.user().isAgent() || !needsCredential,
+                () -> !ctx.user().isAgent() || !server.noneAgentsRefused(),
                 () -> connected(ctx, server, uri, needsCredential, state));
         if (!verdict.passes()) {
             String reason = denial != null && denial.startsWith("agent_") ? denial : verdict.reason();
@@ -499,7 +499,9 @@ public final class PrimitiveService {
                 case NOT_FOUND -> throw notFound(ctx, server, resource, variables, uri, reason, started);
                 case UPSTREAM_UNAVAILABLE -> throw failed(ctx, server, resource, variables,
                         "contracts_version_unsupported".equals(reason) ? "deny" : "allow", reason, "upstream_unavailable", started);
-                case CREDENTIAL_REQUIRED -> throw credentialRequired(ctx, server, resource, variables, started, (Resolution.Required) state.resolution);
+                case CREDENTIAL_REQUIRED -> throw ctx.user().isAgent()
+                        ? notFound(ctx, server, resource, variables, uri, "principal_not_eligible", started)
+                        : credentialRequired(ctx, server, resource, variables, started, (Resolution.Required) state.resolution);
                 case PASSES -> throw new IllegalStateException("a passing verdict is not a refusal");
             }
         }
@@ -515,7 +517,8 @@ public final class PrimitiveService {
                     () -> stillReadable(server, resource));
         } catch (UpstreamException e) {
             log.warn("resources/read rid={} to {} failed: {} {}", ctx.requestId(), server.serverId(), e.kind(), e.getMessage());
-            throw failed(ctx, server, resource, variables, "allow", "upstream_unavailable", "upstream_unavailable", started);
+            throw failed(ctx, server, resource, variables, "allow", e.reason() != null ? e.reason() : "upstream_unavailable", "upstream_unavailable",
+                    started);
         } catch (RuntimeException e) {
             // Only the class: JDK messages can quote header values, i.e. the credential.
             log.error("resources/read rid={} to {} failed: {}", ctx.requestId(), server.serverId(), e.getClass().getName());
@@ -710,8 +713,9 @@ public final class PrimitiveService {
     /** What the broker answered other than a credential or a missing connection: the IdP refused, which is a refusal of access; the rest is a failure. */
     private RpcFailure credentialProblem(CallContext ctx, McpServer server, ResourceDefinition resource, Map<String, String> variables, String uri,
                                          Resolution resolution, long started) {
-        if (resolution instanceof Resolution.Denied) {
-            return notFound(ctx, server, resource, variables, uri, "exchange_denied", started);
+        if (resolution instanceof Resolution.Denied denied) {
+            return notFound(ctx, server, resource, variables, uri, "principal_not_eligible".equals(denied.reason()) ? denied.reason() : "exchange_denied",
+                    started);
         }
         boolean unavailable = resolution instanceof Resolution.Unavailable;
         return failed(ctx, server, resource, variables, "allow", "upstream_unavailable", unavailable ? "upstream_unavailable" : "internal_error", started);
@@ -768,6 +772,9 @@ public final class PrimitiveService {
         String denial = decision.allowed() ? null : decision.reason();
         if ("policy_unavailable".equals(denial) || "policy_error".equals(denial)) {
             throw promptFailed(ctx, server, definition, denial, started, argsLength);
+        }
+        if (ctx.user().isAgent() && server.noneAgentsRefused()) {
+            throw promptDenied(ctx, server, definition, name, "principal_not_eligible", started, argsLength);
         }
         PromptGetOrder.Verdict verdict = PromptGetOrder.decide(true, decision.allowed(), "policy_forbid".equals(denial),
                 PrimitiveLists.throughFilter(ctx.filter(), server.system()),

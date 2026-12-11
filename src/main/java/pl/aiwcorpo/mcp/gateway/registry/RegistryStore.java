@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import pl.aiwcorpo.mcp.gateway.link.ConnectorEndpoint;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyDataStore;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -72,19 +73,52 @@ public class RegistryStore {
         public void saveConfig(ServerConfig config, boolean create) {
             wrote = true;
             String credential = json.writeValueAsString(credentialJson(config.credential()));
+            ForeignServer foreign = config.foreign();
             if (create) {
                 jdbc.sql("INSERT INTO servers (server_id, system, internal_url, credential, enabled, adapter, allow_plain_http, status, "
-                                + "last_checked_at, last_error, connection, pending_connection) "
-                                + "VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb)")
+                                + "last_checked_at, last_error, connection, pending_connection, connection_options, kind, foreign_config, "
+                                + "config_id, config_revision) "
+                                + "VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?, ?::jsonb, ?::uuid, ?)")
                         .params(config.serverId(), config.system(), config.internalUrl().toString(), credential, config.enabled(),
                                 config.adapter(), config.allowPlainHttp(), config.status(), timestamp(config.lastCheckedAt()),
-                                config.lastError(), connectionText(config.connection()), pendingText(config.pendingConnection())).update();
+                                config.lastError(), connectionText(config.connection()), pendingText(config.pendingConnection()),
+                                config.options().toJson(json), config.kind(), foreign == null ? null : text(foreign.settings()),
+                                foreign == null ? null : foreign.configId(), foreign == null ? 0L : foreign.configRevision()).update();
             } else {
-                // Only the credential and the switch change by hand: the address, the plain-http flag and the adapter mode are set when
-                // the server is added, the rest is what the gateway saw (saveState).
-                jdbc.sql("UPDATE servers SET credential = ?::jsonb, enabled = ?, updated_at = now() WHERE server_id = ?")
-                        .params(credential, config.enabled(), config.serverId()).update();
+                // Only the credential, the switch, the connection options and the settings of a foreign server change by hand: the address,
+                // the plain-http flag and the adapter mode are set when the server is added, the rest is what the gateway saw (saveState).
+                jdbc.sql("UPDATE servers SET credential = ?::jsonb, enabled = ?, connection_options = ?::jsonb, "
+                                + "foreign_config = COALESCE(?::jsonb, foreign_config), config_revision = ?, updated_at = now() WHERE server_id = ?")
+                        .params(credential, config.enabled(), config.options().toJson(json), foreign == null ? null : text(foreign.settings()),
+                                foreign == null ? 0L : foreign.configRevision(), config.serverId()).update();
             }
+        }
+
+        /**
+         * A server of kind server that becomes foreign in place (adoptServer): the address under the connector, a new registration, nothing
+         * approved on the leg to the foreign server, the manifest entries stay. Moves the change counter.
+         */
+        public void adopt(ServerConfig adopted) {
+            wrote = true;
+            ForeignServer foreign = adopted.foreign();
+            jdbc.sql("UPDATE servers SET kind = 'foreign', internal_url = ?, allow_plain_http = ?, credential = ?::jsonb, connection_options = ?::jsonb, "
+                            + "foreign_config = ?::jsonb, config_id = ?::uuid, config_revision = ?, connection = NULL, pending_connection = ?::jsonb, "
+                            + "status = ?, last_error = ?, last_push_at = NULL, foreign_observation = NULL, updated_at = now() WHERE server_id = ?")
+                    .params(adopted.internalUrl().toString(), adopted.allowPlainHttp(),
+                            json.writeValueAsString(credentialJson(adopted.credential())), adopted.options().toJson(json), text(foreign.settings()),
+                            foreign.configId(), foreign.configRevision(), pendingText(adopted.pendingConnection()), adopted.status(),
+                            adopted.lastError(), adopted.serverId()).update();
+        }
+
+        /** The row of a server as it was before an adoption that was undone: kind server, its own address, no settings of a foreign server. */
+        public void restore(ServerConfig original) {
+            wrote = true;
+            jdbc.sql("UPDATE servers SET kind = 'server', internal_url = ?, allow_plain_http = ?, credential = ?::jsonb, connection_options = ?::jsonb, "
+                            + "foreign_config = NULL, config_id = NULL, config_revision = 0, connection = ?::jsonb, pending_connection = ?::jsonb, "
+                            + "status = ?, last_error = ?, last_push_at = NULL, foreign_observation = NULL, updated_at = now() WHERE server_id = ?")
+                    .params(original.internalUrl().toString(), original.allowPlainHttp(), json.writeValueAsString(credentialJson(original.credential())),
+                            original.options().toJson(json), connectionText(original.connection()), pendingText(original.pendingConnection()),
+                            original.status(), original.lastError(), original.serverId()).update();
         }
 
         /** What a check or an approval found: the status, the connection and the connection that waits. Moves the change counter. */
@@ -176,7 +210,7 @@ public class RegistryStore {
          */
         public void deleteAll() {
             wrote = true;
-            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "registry_policies",
+            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_policies",
                     "registry_namespaces", "registry_servers", "servers")) {
                 jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(serverId).update();
             }
@@ -200,7 +234,7 @@ public class RegistryStore {
          */
         public void purgeLeftovers() {
             wrote = true;
-            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "registry_policies",
+            for (String table : List.of("registry_tools", "registry_primitives", "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_policies",
                     "registry_namespaces", "registry_servers")) {
                 jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(serverId).update();
             }
@@ -319,6 +353,7 @@ public class RegistryStore {
     private final TransactionTemplate transactions;
     private final ChangeCounter changes;
     private final PolicyDataStore policyData;
+    private volatile ConnectorEndpoint connector = ConnectorEndpoint.NONE;
 
     public RegistryStore(JdbcClient jdbc, JsonMapper json, PlatformTransactionManager transactionManager, ChangeCounter changes,
                          PolicyDataStore policyData) {
@@ -328,6 +363,52 @@ public class RegistryStore {
         this.transactions = new TransactionTemplate(transactionManager);
         this.changes = changes;
         this.policyData = policyData;
+    }
+
+    /**
+     * The connector the foreign servers are reached through. The address and the plain-http flag of a foreign server are read from it each time the
+     * row is read, not from the columns, so a changed {@code MCP_CONNECTOR_URL} reaches every foreign server at once.
+     */
+    public void useConnector(ConnectorEndpoint endpoint) {
+        this.connector = endpoint;
+    }
+
+    /**
+     * Writes the computed addresses of the foreign servers into the column that shows them, after the operator changed the connector. The gateway
+     * does not start when foreign servers exist and no connector is set: their rows would otherwise keep the old connector address.
+     */
+    public int reconcileForeignAddresses() {
+        ConnectorEndpoint endpoint = connector;
+        if (!endpoint.configured()) {
+            long foreignRows = configs().stream().filter(ServerConfig::isForeign).count();
+            if (foreignRows > 0) {
+                throw new IllegalStateException(foreignRows + " foreign servers are registered and gateway.connector.url (MCP_CONNECTOR_URL) is not set: "
+                        + "they are reachable only through the connector");
+            }
+            return 0;
+        }
+        int changed = 0;
+        for (ServerConfig config : configs()) {
+            if (config.isForeign() && !endpoint.internalUrl(config.serverId()).toString().equals(storedInternalUrl(config.serverId()))) {
+                jdbc.sql("UPDATE servers SET internal_url = ?, allow_plain_http = ?, updated_at = now() WHERE server_id = ?")
+                        .params(endpoint.internalUrl(config.serverId()).toString(), endpoint.allowPlainHttp(), config.serverId()).update();
+                changed++;
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * What the connector answered to a push: when it was made and the {@code foreign} and {@code catalog} parts of the answer. Not a change of the
+     * registry, so the instances need not read it again.
+     */
+    public void recordPush(String serverId, java.time.Instant at, JsonNode observation) {
+        jdbc.sql("UPDATE servers SET last_push_at = ?, foreign_observation = ?::jsonb WHERE server_id = ?")
+                .params(timestamp(at), text(observation), serverId).update();
+    }
+
+    private String storedInternalUrl(String serverId) {
+        return jdbc.sql("SELECT internal_url FROM servers WHERE server_id = ?").param(serverId).query(String.class).single();
     }
 
     /** Policy data inside a transaction that holds the lock of the {@code policy_state} row (see {@link #policyLocked}). */
@@ -425,7 +506,9 @@ public class RegistryStore {
 
     private static final String CONFIG_SELECT = "SELECT server_id, system, internal_url, credential::text AS credential, enabled, adapter, "
             + "allow_plain_http, status, last_checked_at, last_error, connection::text AS connection, "
-            + "pending_connection::text AS pending_connection FROM servers";
+            + "pending_connection::text AS pending_connection, connection_options::text AS connection_options, kind, "
+            + "foreign_config::text AS foreign_config, config_id::text AS config_id, config_revision, last_push_at, "
+            + "foreign_observation::text AS foreign_observation FROM servers";
 
     /** Every server of the registry, in serverId order. */
     public List<ServerConfig> configs() {
@@ -473,11 +556,27 @@ public class RegistryStore {
         List<String> accepted = new java.util.ArrayList<>();
         credential.path("acceptedTypes").forEach(type -> accepted.add(type.asString()));
         java.sql.Timestamp checked = rs.getTimestamp("last_checked_at");
-        return new ServerConfig(rs.getString("server_id"), rs.getString("system"), java.net.URI.create(rs.getString("internal_url")),
+        ForeignServer foreign = foreign(rs);
+        ConnectorEndpoint endpoint = connector;
+        boolean viaConnector = foreign != null && endpoint.configured();
+        return new ServerConfig(rs.getString("server_id"), rs.getString("system"),
+                viaConnector ? endpoint.internalUrl(rs.getString("server_id")) : java.net.URI.create(rs.getString("internal_url")),
                 new ServerConfig.Credential(credential.path("required").asBoolean(true), accepted,
                         credential.path("type").asString(null)), rs.getBoolean("enabled"), rs.getBoolean("adapter"),
-                rs.getBoolean("allow_plain_http"), rs.getString("status"), checked == null ? null : checked.toInstant(),
-                rs.getString("last_error"), connection(rs.getString("connection")), pending(rs.getString("pending_connection")));
+                viaConnector ? endpoint.allowPlainHttp() : rs.getBoolean("allow_plain_http"), rs.getString("status"),
+                checked == null ? null : checked.toInstant(),
+                rs.getString("last_error"), connection(rs.getString("connection")), pending(rs.getString("pending_connection")),
+                pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.fromJson(json.readTree(rs.getString("connection_options"))), foreign);
+    }
+
+    private ForeignServer foreign(ResultSet rs) throws SQLException {
+        String settings = rs.getString("foreign_config");
+        if (settings == null || !ServerConfig.KIND_FOREIGN.equals(rs.getString("kind"))) {
+            return null;
+        }
+        java.sql.Timestamp pushed = rs.getTimestamp("last_push_at");
+        return new ForeignServer((ObjectNode) json.readTree(settings), rs.getString("config_id"), rs.getLong("config_revision"),
+                pushed == null ? null : pushed.toInstant(), tree(rs.getString("foreign_observation")));
     }
 
     private static java.sql.Timestamp timestamp(java.time.Instant at) {
@@ -553,7 +652,9 @@ public class RegistryStore {
         ObjectNode node = json.createObjectNode();
         node.put("required", credential.required());
         credential.acceptedTypes().forEach(node.putArray("acceptedTypes")::add);
-        node.put("type", credential.type());
+        if (credential.type() != null) {
+            node.put("type", credential.type());
+        }
         return node;
     }
 

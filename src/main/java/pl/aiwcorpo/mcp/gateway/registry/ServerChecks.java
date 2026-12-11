@@ -60,6 +60,18 @@ public final class ServerChecks implements DisposableBean {
 
     private static final Duration RETRY_AFTER_FAILURE = Duration.ofSeconds(5);
 
+    private volatile ForeignRegistration.Gate connector;
+    private volatile String connectorTrustDigest;
+
+    /**
+     * The connector that a foreign server is looked at through: the look is a push of its configuration, which the connector answers with what it
+     * saw of the foreign server, and a pull of the manifest it built. {@code trustDigest} is the digest the connector must report for its CAs.
+     */
+    public void useConnector(ForeignRegistration.Gate gate, String trustDigest) {
+        this.connector = gate;
+        this.connectorTrustDigest = trustDigest;
+    }
+
     private final RegistryStore store;
     private final RegistryService registry;
     private final ServerLinks links;
@@ -116,7 +128,7 @@ public final class ServerChecks implements DisposableBean {
             for (ServerConfig config : store.configs()) {
                 present.add(config.serverId());
                 Instant last = lastLooked.get(config.serverId());
-                if (!config.enabled() || (last != null && Duration.between(last, now).compareTo(interval) < 0)) {
+                if ((!config.enabled() && !config.isForeign()) || (last != null && Duration.between(last, now).compareTo(interval) < 0)) {
                     continue;
                 }
                 if (inFlight.add(config.serverId())) {
@@ -145,8 +157,14 @@ public final class ServerChecks implements DisposableBean {
      * the administrator approves the fingerprint afterwards, and nothing of the answer is approved by the pull).
      */
     public Contact contact(URI url, Instant now) {
+        return contact(ServerLinks.Target.plain(url), now);
+    }
+
+    /** The same with the connection options the administrator gave: the location of the well-known documents and the token of an intermediary. */
+    public Contact contact(ServerLinks.Target target, Instant now) {
+        URI url = target.internalUrl();
         if (!"https".equals(url.getScheme())) {
-            ServerLinks.Pull pull = links.pullManifest(url, ServerTls.PLAIN, null);
+            ServerLinks.Pull pull = links.pullManifest(target, ServerTls.PLAIN, null);
             return pull.succeeded() ? new Contact.Reached(new ServerConfig.PendingConnection(ServerTls.PLAIN, null, null, null, java.util.List.of(), null,
                     false, "first_connection", now), pull.manifest()) : failed(pull, false);
         }
@@ -160,7 +178,7 @@ public final class ServerChecks implements DisposableBean {
                     ? "the TLS handshake with the server failed" : "no TLS handshake could be made with the address");
         }
         String mode = ConnectionRules.proposal(true, presented.validatesAsCa());
-        ServerLinks.Pull pull = links.pullManifestBeforeApproval(url, mode, presented.leaf().fingerprint());
+        ServerLinks.Pull pull = links.pullManifestBeforeApproval(target, mode, presented.leaf().fingerprint());
         if (!pull.succeeded()) {
             return failed(pull, true);
         }
@@ -173,7 +191,7 @@ public final class ServerChecks implements DisposableBean {
             case TLS_HANDSHAKE_FAILED -> new Contact.Failed("tls_handshake_failed", pull.message());
             case INVALID -> new Contact.Failed("manifest_invalid", pull.message());
             case UNREACHABLE -> new Contact.Failed(https ? "tls_handshake_failed" : "manifest_unreachable", pull.message());
-            case REJECTED -> new Contact.Failed("manifest_unreachable", pull.message());
+            case REJECTED, TOKEN_FAILED, TOKEN_WITHHELD -> new Contact.Failed("manifest_unreachable", pull.message());
         };
     }
 
@@ -247,8 +265,7 @@ public final class ServerChecks implements DisposableBean {
             }
             String statusNow = before.connectionApproved() || !ServerConfig.CONNECTED.equals(finalStatus) ? finalStatus
                     : ServerConfig.PENDING_APPROVAL;
-            ServerConfig after = new ServerConfig(before.serverId(), before.system(), before.internalUrl(), before.credential(), before.enabled(),
-                    before.adapter(), before.allowPlainHttp(), statusNow, now, finalError, connection, pending);
+            ServerConfig after = before.withState(statusNow, now, finalError, connection, pending);
             if (!sameObservation(before, after)) {
                 tx.saveState(after);
                 changed[0] = true;
@@ -293,7 +310,11 @@ public final class ServerChecks implements DisposableBean {
 
     /** One look at a server, over the network and nothing else. */
     Observation observe(ServerConfig config, Instant now) {
+        if (config.isForeign()) {
+            return observeForeign(config, now);
+        }
         URI url = config.internalUrl();
+        ServerLinks.Target target = new ServerLinks.Target(config.serverId(), url, config.options());
         ServerConfig.Connection approved = config.connection();
         boolean https = "https".equals(url.getScheme());
         String serverId = config.serverId();
@@ -301,7 +322,7 @@ public final class ServerChecks implements DisposableBean {
             if (!config.allowPlainHttp()) {
                 return Observation.failed(ServerConfig.UNREACHABLE, "plain_http_not_allowed");
             }
-            return afterPull(links.pullManifest(url, ServerTls.PLAIN, null), config, null, false, null);
+            return afterPull(links.pullManifest(target, ServerTls.PLAIN, null), config, null, false, null);
         }
         if (approved == null) {
             ServerTls.Presented presented;
@@ -313,10 +334,10 @@ public final class ServerChecks implements DisposableBean {
                 return Observation.failed(ServerConfig.UNREACHABLE, "tls_handshake_failed");
             }
             String mode = ConnectionRules.proposal(true, presented.validatesAsCa());
-            ServerLinks.Pull pull = links.pullManifestBeforeApproval(url, mode, presented.leaf().fingerprint());
+            ServerLinks.Pull pull = links.pullManifestBeforeApproval(target, mode, presented.leaf().fingerprint());
             return afterPull(pull, config, pendingOf(mode, presented, "first_connection", now), false, null);
         }
-        ServerLinks.Pull pull = links.pullManifest(url, approved.tlsMode(), approved.fingerprint());
+        ServerLinks.Pull pull = links.pullManifest(target, approved.tlsMode(), approved.fingerprint());
         if (pull.succeeded()) {
             ServerCertificate leaf = pull.certificate().orElse(null);
             boolean renewed = ServerTls.CA.equals(approved.tlsMode()) && leaf != null && !leaf.fingerprint().equals(approved.fingerprint());
@@ -342,6 +363,79 @@ public final class ServerChecks implements DisposableBean {
                 pendingOf(verdict.pendingMode(), presented, verdict.pendingReason(), now), false, null);
     }
 
+    /**
+     * A look at a foreign server: the configuration is pushed again (the connector forgets it after 15 minutes without a push), and the answer
+     * says what the connector saw at the foreign server. The leg that is approved or proposed is the one from the connector to the foreign server.
+     */
+    private Observation observeForeign(ServerConfig config, Instant now) {
+        ForeignRegistration.Gate gate = connector;
+        if (gate == null) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+        }
+        ForeignRegistration.Pushed pushed = gate.push(config);
+        if (pushed.kind() == ForeignRegistration.Pushed.Kind.UNREACHABLE) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+        }
+        if (pushed.kind() == ForeignRegistration.Pushed.Kind.REJECTED) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "config_rejected");
+        }
+        if (!connectorTrustDigest.equals(pushed.ack().path("trustDigest").asString(null))) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "connector_policy_mismatch");
+        }
+        tools.jackson.databind.JsonNode seen = pushed.ack().path("foreign");
+        ServerConfig.Connection approved = config.connection();
+        boolean plain = !config.foreign().foreignUrl().regionMatches(true, 0, "https://", 0, 8);
+        switch (seen.path("status").asString("unreachable")) {
+            case "ok" -> { }
+            case "address_refused" -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_address_refused");
+            }
+            case "tls_handshake_failed" -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_tls_handshake_failed");
+            }
+            case "certificate_changed" -> {
+                ServerConfig.PendingConnection changed = ForeignRegistration.pending(seen.path("certificate"), plain, now);
+                ServerConfig.PendingConnection proposal = new ServerConfig.PendingConnection(changed.validatesAsCa() ? ServerTls.CA : ServerTls.PINNED,
+                        changed.fingerprint(), changed.subject(), changed.issuer(), changed.sans(), changed.notAfter(), changed.validatesAsCa(),
+                        "certificate_changed", now);
+                return new Observation(ServerConfig.CERTIFICATE_CHANGED, "certificate_changed", null, proposal, false, null);
+            }
+            default -> {
+                return Observation.failed(ServerConfig.UNREACHABLE, "foreign_unreachable");
+            }
+        }
+        ForeignRegistration.Pulled pulled = gate.pull(config.serverId());
+        if (configMissing(pulled)) {
+            // The connector restarted between the push and the pull: one more push, one more pull, no chain.
+            if (gate.push(config).kind() != ForeignRegistration.Pushed.Kind.ACCEPTED) {
+                return Observation.failed(ServerConfig.UNREACHABLE, "connector_unreachable");
+            }
+            pulled = gate.pull(config.serverId());
+        }
+        if (pulled.kind() == ForeignRegistration.Pulled.Kind.PENDING) {
+            return Observation.failed(ServerConfig.UNREACHABLE, "catalog_pending");
+        }
+        if (pulled.kind() == ForeignRegistration.Pulled.Kind.FAILED) {
+            return Observation.failed(ServerConfig.UNREACHABLE, configMissing(pulled) ? "config_missing" : "manifest_unreachable");
+        }
+        if (approved == null) {
+            return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), ForeignRegistration.pending(seen.path("certificate"), plain, now),
+                    false, null);
+        }
+        ServerCertificate renewed = null;
+        tools.jackson.databind.JsonNode certificate = seen.path("certificate");
+        if (ServerTls.CA.equals(approved.tlsMode()) && certificate.isObject()
+                && !certificate.path("fingerprint").asString("").equals(approved.fingerprint())) {
+            renewed = ForeignRegistration.leaf(certificate);
+        }
+        return new Observation(ServerConfig.CONNECTED, null, pulled.manifest(), null, config.pendingConnection() != null, renewed);
+    }
+
+    private static boolean configMissing(ForeignRegistration.Pulled pulled) {
+        return pulled.kind() == ForeignRegistration.Pulled.Kind.FAILED && pulled.status() == 409
+                && "config_missing".equals(pulled.error() == null ? null : pulled.error().path("error").asString(null));
+    }
+
     private static Observation afterPull(ServerLinks.Pull pull, ServerConfig config, ServerConfig.PendingConnection pending,
                                          boolean clearPending, ServerCertificate renewed) {
         if (pull.succeeded()) {
@@ -353,6 +447,8 @@ public final class ServerChecks implements DisposableBean {
             case TLS_HANDSHAKE_FAILED -> Observation.failed(ServerConfig.UNREACHABLE, "tls_handshake_failed");
             case UNREACHABLE -> Observation.failed(ServerConfig.UNREACHABLE, https ? "tls_handshake_failed" : "manifest_unreachable");
             case REJECTED -> Observation.failed(ServerConfig.UNREACHABLE, "manifest_unreachable");
+            case TOKEN_FAILED -> Observation.failed(ServerConfig.UNREACHABLE, "intermediary_token_failed");
+            case TOKEN_WITHHELD -> Observation.failed(ServerConfig.UNREACHABLE, "intermediary_token_withheld_until_approval");
             case INVALID -> Observation.failed(ServerConfig.MANIFEST_INVALID, "manifest_invalid");
         };
     }

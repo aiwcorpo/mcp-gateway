@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import pl.aiwcorpo.mcp.gateway.audit.AuditLog;
 import pl.aiwcorpo.mcp.gateway.jwt.JwksController;
 import pl.aiwcorpo.mcp.gateway.jwt.UuidV7;
+import pl.aiwcorpo.mcp.gateway.link.ConnectionOptions;
 import pl.aiwcorpo.mcp.gateway.link.ServerLinks;
 import pl.aiwcorpo.mcp.gateway.net.AddressPolicy;
 import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
@@ -92,7 +93,9 @@ class ServerAddressAndPurposeTest extends GatewayTestBase {
         TestMcpServer server = env.startServer("mcp-addr");
         started.add(server);
         ServerAdmin strict = new ServerAdmin(store, registry, checks, validator, new AddressPolicy(false), policies, audit, "mcp-gateway", JSON,
-                Clock.systemUTC(), Duration.ZERO, id -> { });
+                Clock.systemUTC(), Duration.ZERO, id -> { },
+                new pl.aiwcorpo.mcp.gateway.link.IntermediaryTokens(pl.aiwcorpo.mcp.gateway.link.BoundSecrets.unconfigured(JSON), new AddressPolicy(false),
+                        serverTls, JSON));
         pl.aiwcorpo.mcp.gateway.auth.GatewayUser administrator = new pl.aiwcorpo.mcp.gateway.auth.GatewayUser(ADMIN_SUB, "a.admin", "mcp-portal-bff",
                 List.of("mcp-platform-admin"), "unused");
 
@@ -119,10 +122,10 @@ class ServerAddressAndPurposeTest extends GatewayTestBase {
         // The same server and the same name, but now the host resolves to an address that is refused (as DNS rebinding makes it).
         ServerLinks strict = new ServerLinks(new AddressPolicy(false), serverTls, issuer, JSON);
 
-        ServerLinks.Pull pull = strict.pullManifest(URI.create("https://127.0.0.1:" + server.port() + "/mcp"), "ca", null);
+        ServerLinks.Pull pull = strict.pullManifest(ServerLinks.Target.plain(URI.create("https://127.0.0.1:" + server.port() + "/mcp")), "ca", null);
         assertThat(pull.succeeded()).isFalse();
         assertThat(pull.failure()).isEqualTo(ServerLinks.Failure.ADDRESS_REFUSED);
-        assertThat(strict.pushPolicyData(URI.create("https://127.0.0.1:" + server.port() + "/mcp"), "mcp-addr", "ca", null, 1, JSON.createObjectNode())
+        assertThat(strict.pushPolicyData(new ServerLinks.Target("mcp-addr", URI.create("https://127.0.0.1:" + server.port() + "/mcp"), ConnectionOptions.DEFAULT), "mcp-addr", "ca", null, 1, JSON.createObjectNode())
                 .failure()).isEqualTo(ServerLinks.Failure.ADDRESS_REFUSED);
         assertThat(server.manifestReads()).isEmpty();
         assertThat(server.policyPushes()).isEmpty();

@@ -26,11 +26,33 @@ public final class RegistryViews {
     }
 
     /**
+     * The same question for the pending entry of a tool of a foreign server, which has no risk of its own yet: it is lowered only when the risk an
+     * administrator would apply by default, the hint, lies below the floor of the name. The floor of the store already holds the hint of every
+     * version seen, the pending one included; a hint that is below it therefore cannot be that hint, so comparing with the stored floor is the same as
+     * leaving the hint of the entry out of it, and an entry without history is never lowered.
+     */
+    public static boolean foreignLowers(int hint, int floor, int approvedRisk) {
+        return hint < Math.max(floor, approvedRisk);
+    }
+
+    /**
      * One row per tool. A tool with a pending entry shows that entry (status pending_approval, with the change and its source); the
      * definition in force is available through the pending endpoint for the diff. An adapter does not see who classified a tool and when:
      * that is the identity of administrators and none of its business.
      */
     public static ObjectNode server(JsonMapper json, RegisteredServer server, boolean forAdapter, java.util.Map<String, Integer> floors) {
+        return server(json, server, forAdapter, floors, false);
+    }
+
+    /** @param foreign the server is of kind foreign: its pending entries of source adapter carry {@code riskHint} */
+    public static ObjectNode server(JsonMapper json, RegisteredServer server, boolean forAdapter, java.util.Map<String, Integer> floors,
+                                    boolean foreign) {
+        return server(json, server, forAdapter, floors, foreign, tool -> false);
+    }
+
+    /** @param alwaysConfirm whether the administrator marked the tool: {@code alwaysConfirm: true} is written for those only */
+    public static ObjectNode server(JsonMapper json, RegisteredServer server, boolean forAdapter, java.util.Map<String, Integer> floors,
+                                    boolean foreign, java.util.function.Predicate<String> alwaysConfirm) {
         ObjectNode view = json.createObjectNode();
         view.put("serverId", server.serverId());
         view.put("system", server.system());
@@ -55,8 +77,14 @@ public final class RegistryViews {
                 entry.put("status", "pending_approval");
                 entry.put("change", pending.change());
                 entry.put("source", pending.source());
-                if (lowers(pending, floors.getOrDefault(tool.name(), 0), tool.approvedRisk())) {
+                boolean foreignEntry = foreign && "adapter".equals(pending.source());
+                int hint = foreignEntry ? pl.aiwcorpo.mcp.gateway.registry.ForeignRisk.hint(pending.entry()).ordinal() : -1;
+                if (foreignEntry ? foreignLowers(hint, floors.getOrDefault(tool.name(), 0), tool.approvedRisk())
+                        : lowers(pending, floors.getOrDefault(tool.name(), 0), tool.approvedRisk())) {
                     entry.put("riskLowered", true);
+                }
+                if (foreignEntry) {
+                    entry.put("riskHint", riskHint(pending.entry()));
                 }
             } else {
                 entry.put("status", "approved");
@@ -70,6 +98,9 @@ public final class RegistryViews {
             } else {
                 entry.putNull("approvedInVersion");
             }
+            if (alwaysConfirm.test(tool.name())) {
+                entry.put("alwaysConfirm", true);
+            }
             tools.add(entry);
         });
         for (PrimitiveKind kind : PrimitiveKind.values()) {
@@ -79,6 +110,11 @@ public final class RegistryViews {
             }
         }
         return view;
+    }
+
+    /** The hint of a tool of a foreign server, as the connector wrote the annotations of its entry. */
+    public static String riskHint(tools.jackson.databind.JsonNode entry) {
+        return pl.aiwcorpo.mcp.gateway.registry.ForeignRisk.hint(entry).name();
     }
 
     /** A resource, template or prompt as RegistryServer lists it: the pending entry when there is one, else the approved one, and the status of both. */

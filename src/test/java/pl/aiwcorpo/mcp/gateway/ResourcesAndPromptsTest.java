@@ -19,6 +19,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import com.nimbusds.jwt.JWTClaimsSet;
 
 import pl.aiwcorpo.mcp.gateway.agent.AgentClient;
+import pl.aiwcorpo.mcp.gateway.support.BrokerStub;
 import pl.aiwcorpo.mcp.gateway.server.Risk;
 import pl.aiwcorpo.mcp.gateway.support.Contracts;
 import pl.aiwcorpo.mcp.testserver.TestMcpServer;
@@ -477,7 +478,12 @@ class ResourcesAndPromptsTest extends DocsServerTestBase {
             agentStore.suspend(CLIENT_AGENT, ADMIN_SUB, Instant.now(), "test");
         }
         agents.refresh();
+        jdbc.sql("UPDATE policy_state SET revision = revision + 1 WHERE id = 1").update();
+        policyService.reload();
     }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    pl.aiwcorpo.mcp.gateway.policy.PolicyService policyService;
 
     @Test
     void anAgentReadsWhatItsGroupsLeaveAndTheCeilingOfRiskDoesNotLimitReading(CapturedOutput output) throws Exception {
@@ -494,18 +500,37 @@ class ResourcesAndPromptsTest extends DocsServerTestBase {
     }
 
     @Test
-    void anAgentIsRefusedATemplateThatNeedsACredentialOfAPersonBeforeTheBroker(CapturedOutput output) throws Exception {
+    void anAgentReadsATemplateThatNeedsACredentialWithPtyInBothTokens() throws Exception {
         registerAgent(false);
         env.broker.clear();
         server.clearRequests();
 
         HttpResponse<String> response = read(agentToken(), "/mcp", ISSUE);
 
-        assertThat(error(response).path("code").asInt()).isEqualTo(-32602);
-        assertThat(error(response).path("message").asString()).isEqualTo("Resource not found");
-        assertThat(lastEvent(output, rid(response), "resource_read").path("reason").asString()).isEqualTo("principal_not_eligible");
-        assertThat(resolveCount()).isZero();
-        assertThat(serverCalls("resources/read")).isEmpty();
+        assertThat(JSON.readTree(response.body()).path("result").path("contents").get(0).path("text").asString()).contains("ABC-123");
+        assertThat(env.broker.received().stream().filter(r -> r.path().equals("/v1/credentials/resolve")))
+                .isNotEmpty().allSatisfy(r -> assertThat(r.rejectReason()).isNull());
+        TestMcpServer.RecordedRequest call = serverCalls("resources/read").getLast();
+        assertThat(claims(call.header("authorization")).path("pty").asString()).isEqualTo("agent");
+    }
+
+    @Test
+    void aBrokerThatRefusesTheAgentOrHasNoConnectionForItAnswersAsAnUnknownResource(CapturedOutput output) throws Exception {
+        registerAgent(false);
+        for (BrokerStub.Mode mode : List.of(BrokerStub.Mode.PRINCIPAL_NOT_ELIGIBLE, BrokerStub.Mode.REQUIRED)) {
+            env.broker.mode(mode);
+            server.clearRequests();
+
+            HttpResponse<String> response = read(agentToken(), "/mcp", ISSUE);
+
+            assertThat(error(response).path("code").asInt()).as(mode.name()).isEqualTo(-32602);
+            assertThat(error(response).path("message").asString()).isEqualTo("Resource not found");
+            assertThat(error(response).path("data").has("connectUrl")).as("an agent is not sent to the portal").isFalse();
+            if (mode == BrokerStub.Mode.PRINCIPAL_NOT_ELIGIBLE) {
+                assertThat(lastEvent(output, rid(response), "resource_read").path("reason").asString()).isEqualTo("principal_not_eligible");
+            }
+            assertThat(serverCalls("resources/read")).isEmpty();
+        }
     }
 
     @Test

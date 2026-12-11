@@ -94,8 +94,12 @@ public final class TestMcpServer implements AutoCloseable {
     private final List<RecordedRequest> manifestReads = new CopyOnWriteArrayList<>();
     private final List<RecordedRequest> policyPushes = new CopyOnWriteArrayList<>();
     private volatile pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data heldPolicyData;
+    private volatile java.util.Set<String> heldAllowedClients;
+    private volatile java.util.Set<String> heldAllowedAgentClients;
     private volatile boolean policyPushFails;
     private volatile boolean policyPushIgnored;
+    private final List<String> wellKnownPaths = new CopyOnWriteArrayList<>();
+    private volatile String jwtHeader = "authorization";
     private volatile int manifestStatus = 200;
     private volatile JsonNode servedManifest;
 
@@ -119,13 +123,39 @@ public final class TestMcpServer implements AutoCloseable {
             this.server = https;
         }
         server.createContext(config.path(), this::handle);
-        server.createContext("/.well-known/", this::handleWellKnown);
+        server.createContext("/.well-known/", exchange -> handleWellKnown(exchange, ""));
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     }
 
     public TestMcpServer start() {
         server.start();
         return this;
+    }
+
+    /**
+     * The header the internal JWT is read from, as the starter setting of C14: with a name other than Authorization the value is the bare
+     * compact JWS and Authorization is left to the token of an intermediary.
+     */
+    public void jwtHeader(String name) {
+        jwtHeader = name.toLowerCase(Locale.ROOT);
+    }
+
+    /** Serves the well-known documents also under {@code base}, next to an MCP endpoint at {@code base/<last segment>}. */
+    public void wellKnownUnder(String base) {
+        server.createContext(base + "/.well-known/", exchange -> handleWellKnown(exchange, base));
+    }
+
+    /** The paths of the requests to the well-known documents, in the order they arrived. */
+    public List<String> wellKnownPaths() {
+        return List.copyOf(wellKnownPaths);
+    }
+
+    private String internalJwt(Map<String, List<String>> headers) {
+        if ("authorization".equals(jwtHeader)) {
+            return first(headers, "authorization");
+        }
+        String bare = first(headers, jwtHeader);
+        return bare == null ? null : "Bearer " + bare;
     }
 
     public int port() {
@@ -154,6 +184,8 @@ public final class TestMcpServer implements AutoCloseable {
     /** Forgets the policy data, as a restart does: the next tools/call is refused as policy_data_stale until the gateway pushes. */
     public void forgetPolicyData() {
         heldPolicyData = null;
+        heldAllowedClients = null;
+        heldAllowedAgentClients = null;
     }
 
     /** {@code POST /.well-known/mcp-policy-data} answers 503 while this is on: a push that does not reach the server. */
@@ -421,11 +453,13 @@ public final class TestMcpServer implements AutoCloseable {
         reportedVersion = version;
     }
 
-    private void handleWellKnown(HttpExchange exchange) throws IOException {
+    private void handleWellKnown(HttpExchange exchange, String base) throws IOException {
         try (exchange) {
             Map<String, List<String>> headers = lowerCase(exchange.getRequestHeaders());
             String body = new String(exchange.getRequestBody().readNBytes(1 << 20), StandardCharsets.UTF_8);
-            String path = exchange.getRequestURI().getPath();
+            String requested = exchange.getRequestURI().getPath();
+            wellKnownPaths.add(requested);
+            String path = requested.substring(base.length());
             String method = exchange.getRequestMethod();
             if ("GET".equals(method) && "/.well-known/mcp-manifest".equals(path)) {
                 manifest(exchange, headers, body);
@@ -455,7 +489,7 @@ public final class TestMcpServer implements AutoCloseable {
      * decides. The data is kept in memory only.
      */
     private void policyData(HttpExchange exchange, Map<String, List<String>> headers, String body) throws IOException {
-        InternalJwtVerifier.Result auth = verifier.verify(first(headers, "authorization"), first(headers, "x-request-id"),
+        InternalJwtVerifier.Result auth = verifier.verify(internalJwt(headers), first(headers, "x-request-id"),
                 InternalJwtVerifier.RequestRule.forHttp("POST", "/.well-known/mcp-policy-data"));
         if (!auth.valid()) {
             policyPushes.add(new RecordedRequest("POST", headers, body, null, null, 401, auth.reason(), null, null));
@@ -494,6 +528,8 @@ public final class TestMcpServer implements AutoCloseable {
         if (accepted) {
             heldPolicyData = new pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data(offered,
                     java.util.Optional.ofNullable(data.path("approvedPoliciesHash").asString(null)), true);
+            heldAllowedClients = stringSet(data.path("allowedClients"));
+            heldAllowedAgentClients = stringSet(data.path("allowedAgentClients"));
         }
         pl.aiwcorpo.mcp.manifest.PolicyDataGate.Data now = heldPolicyData;
         pl.aiwcorpo.mcp.manifest.PolicyDataGate.Decision gate = pl.aiwcorpo.mcp.manifest.PolicyDataGate.decide(ownPoliciesHash(), now,
@@ -504,6 +540,12 @@ public final class TestMcpServer implements AutoCloseable {
         ack.put("gate", gate.allowed() ? "ok" : gate.reason());
         policyPushes.add(new RecordedRequest("POST", headers, body, null, null, 200, null, null, null));
         send(exchange, 200, "application/json", JSON.writeValueAsString(ack));
+    }
+
+    private static java.util.Set<String> stringSet(JsonNode array) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        array.forEach(item -> out.add(item.asString()));
+        return java.util.Set.copyOf(out);
     }
 
     /** The hash of the policies this server's own manifest declares; the gate compares it with what the gateway approved. */
@@ -558,6 +600,9 @@ public final class TestMcpServer implements AutoCloseable {
             entry.put("definitionHash", pl.aiwcorpo.mcp.manifest.DefinitionHash.compute(JSON.writeValueAsString(definition),
                     JSON.writeValueAsString(entry), system, JSON.writeValueAsString(credential)));
         }
+        if (contractsVersion != null) {
+            manifest.put("contractsVersion", contractsVersion);
+        }
         if (servesPrimitives) {
             addPrimitives(manifest, system, namespace, credential);
         }
@@ -588,9 +633,6 @@ public final class TestMcpServer implements AutoCloseable {
 
     /** The entries CC-258 adds to a manifest, each with the hash of its kind. */
     private void addPrimitives(ObjectNode manifest, String system, String namespace, ObjectNode credential) {
-        if (contractsVersion != null) {
-            manifest.put("contractsVersion", contractsVersion);
-        }
         String credentialJson = JSON.writeValueAsString(credential);
         ObjectNode runbook = manifest.putArray("resources").addObject();
         runbook.put("name", "runbook");
@@ -647,7 +689,7 @@ public final class TestMcpServer implements AutoCloseable {
 
     private void delete(HttpExchange exchange, Map<String, List<String>> headers, String body) throws IOException {
         String rid = first(headers, "x-request-id");
-        InternalJwtVerifier.Result auth = verifier.verify(first(headers, "authorization"), rid,
+        InternalJwtVerifier.Result auth = verifier.verify(internalJwt(headers), rid,
                 InternalJwtVerifier.RequestRule.forJsonRpc("session/delete", null));
         String sessionId = first(headers, "mcp-session-id");
         if (!auth.valid()) {
@@ -679,7 +721,7 @@ public final class TestMcpServer implements AutoCloseable {
         String toolName = "tools/call".equals(method) ? message.path("params").path("name").asString(null) : null;
         String rid = first(headers, "x-request-id");
         String resourceUri = "resources/read".equals(method) ? message.path("params").path("uri").asString(null) : null;
-        InternalJwtVerifier.Result auth = verifier.verify(first(headers, "authorization"), rid,
+        InternalJwtVerifier.Result auth = verifier.verify(internalJwt(headers), rid,
                 resourceUri != null ? InternalJwtVerifier.RequestRule.forResourceRead(resourceUri)
                         : InternalJwtVerifier.RequestRule.forJsonRpc(method == null ? "" : method, toolName));
         String sessionId = first(headers, "mcp-session-id");
@@ -720,6 +762,19 @@ public final class TestMcpServer implements AutoCloseable {
                             toolError("upstream_unavailable", "The server cannot evaluate this call now.")));
                 } else {
                     send(exchange, 200, "application/json", rpcError(message.get("id"), -32603, "Internal error", "upstream_unavailable"));
+                }
+                return;
+            }
+            java.util.Set<String> clients = heldAllowedClients;
+            java.util.Set<String> agentClients = heldAllowedAgentClients;
+            if (clients != null && !ClientGate.allows((String) auth.claims().get("pty"), (String) auth.claims().get("azp"), clients,
+                    agentClients == null ? java.util.Set.of() : agentClients)) {
+                record(exchange, headers, body, method, toolName, 200, "policy_forbid", sub, sessionIdOf(headers));
+                if ("tools/call".equals(method)) {
+                    audit(rid, auth.claims(), toolName, "denied", "access_denied", started);
+                    send(exchange, 200, "application/json", response(message.get("id"), toolError("access_denied", "You are not allowed to use this tool.")));
+                } else {
+                    send(exchange, 200, "application/json", rpcError(message.get("id"), -32602, "Invalid params", "policy_forbid"));
                 }
                 return;
             }

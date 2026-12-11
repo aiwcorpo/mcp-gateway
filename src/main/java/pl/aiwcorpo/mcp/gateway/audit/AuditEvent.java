@@ -141,6 +141,11 @@ public final class AuditEvent {
         return put("risk", risk);
     }
 
+    /** The hint of the risk of a tool of a foreign server next to the risk the administrator chose (admin_change only). */
+    public AuditEvent riskHint(String hint) {
+        return put("riskHint", hint);
+    }
+
     public AuditEvent decision(String decision, String reason) {
         put("decision", decision);
         return put("reason", reason);
@@ -164,6 +169,25 @@ public final class AuditEvent {
     /** Hash of the definition an admin_change concerns (CC-133). */
     public AuditEvent definitionHash(String hash) {
         return put("definitionHash", hash);
+    }
+
+    /** Hash of the definition that was in force before an automatic approval replaced it (admin_change, description_change_auto_approved). */
+    public AuditEvent definitionHashBefore(String hash) {
+        return put("definitionHashBefore", hash);
+    }
+
+    /** The security settings an admin_change changed: only the fields that changed, as they were and as they are (never the whole document). */
+    public AuditEvent settings(java.util.Map<String, Object> before, java.util.Map<String, Object> after) {
+        fields.put("settingsBefore", new LinkedHashMap<>(before));
+        fields.put("settingsAfter", new LinkedHashMap<>(after));
+        return this;
+    }
+
+    /** The confirmation level a user had chosen and chose now; null is no choice. The two always come together. */
+    public AuditEvent confirmationLevel(String before, String after) {
+        fields.put("levelBefore", before);
+        fields.put("levelAfter", after);
+        return this;
     }
 
     /** Revision of the policy data the decision was made with (C7); 0 is not recorded: it names no data. */
@@ -233,6 +257,28 @@ public final class AuditEvent {
         if (!names.isEmpty()) {
             fields.put("changedFields", java.util.List.copyOf(names));
         }
+        return this;
+    }
+
+    /**
+     * The connection options of a server changed: whether a header other than {@code Authorization} carries the internal JWT and the name of the
+     * file of the secret of the intermediary, or null for none (written as an explicit null). Never a value of a secret.
+     */
+    public AuditEvent connectionOptions(boolean jwtHeaderSet, String intermediaryRef) {
+        fields.put("jwtHeaderSet", jwtHeaderSet);
+        fields.put("intermediaryRef", intermediaryRef);
+        return this;
+    }
+
+    /** Whether a foreign server was registered with plain http to the foreign server, where a credential of a user may go in clear text. */
+    public AuditEvent allowPlainHttp(boolean allowed) {
+        fields.put("allowPlainHttp", allowed);
+        return this;
+    }
+
+    /** The reason the connector gave when it refused the configuration of a foreign server. */
+    public AuditEvent connectorReason(String reason) {
+        fields.put("connectorReason", reason);
         return this;
     }
 

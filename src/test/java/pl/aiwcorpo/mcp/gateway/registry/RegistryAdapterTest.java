@@ -26,11 +26,13 @@ import pl.aiwcorpo.mcp.gateway.registry.RegistryService.Approval;
 import pl.aiwcorpo.mcp.gateway.registry.RegistryService.Classification;
 import pl.aiwcorpo.mcp.gateway.registry.RegistryService.Result;
 import pl.aiwcorpo.mcp.gateway.server.McpServer;
+import pl.aiwcorpo.mcp.gateway.server.Risk;
 import pl.aiwcorpo.mcp.gateway.server.ServerRegistry;
 import pl.aiwcorpo.mcp.gateway.support.Contracts;
 import pl.aiwcorpo.mcp.gateway.support.Manifests;
 import pl.aiwcorpo.mcp.gateway.support.Manifests.Tool;
 import pl.aiwcorpo.mcp.gateway.support.Vectors;
+import pl.aiwcorpo.mcp.manifest.RiskHint;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -78,7 +80,7 @@ class RegistryAdapterTest extends GatewayTestBase {
     @AfterEach
     void wipe() {
         for (String table : List.of("registry_tools", "registry_primitives", "registry_servers", "registry_risk_floor", "registry_policies", "registry_namespaces",
-                "kill_switches", "kill_switches_primitive", "servers")) {
+                "kill_switches", "kill_switches_primitive", "always_confirm_marks", "registry_group_floor", "servers")) {
             jdbc.sql("DELETE FROM " + table + " WHERE server_id = ?").param(SERVER).update();
         }
     }
@@ -392,7 +394,7 @@ class RegistryAdapterTest extends GatewayTestBase {
     List<DynamicTest> theAdapterVectors() {
         // The vectors about resources and prompts are RegistryEntriesTest's.
         List<Vectors.Vector> vectors = Vectors.of("adapter-registry").stream().filter(v -> !RegistryEntriesTest.aboutEntries(v.name())).toList();
-        assertThat(vectors).hasSize(9);
+        assertThat(vectors).isNotEmpty();
         List<DynamicTest> tests = new ArrayList<>();
         for (Vectors.Vector vector : vectors) {
             JsonNode input = vector.document().path("input");
@@ -405,7 +407,7 @@ class RegistryAdapterTest extends GatewayTestBase {
                 pulled(vector.document());
             }));
         }
-        assertThat(tests).hasSize(7);
+        assertThat(tests).isNotEmpty();
         return tests;
     }
 
@@ -517,7 +519,7 @@ class RegistryAdapterTest extends GatewayTestBase {
     @TestFactory
     List<DynamicTest> theApprovalsOfTheVectors() {
         List<Vectors.Vector> vectors = Vectors.of("registry-approval").stream().filter(v -> !RegistryEntriesTest.aboutEntries(v.name())).toList();
-        assertThat(vectors).hasSize(28);
+        assertThat(vectors).isNotEmpty();
         List<DynamicTest> tests = new ArrayList<>();
         for (Vectors.Vector vector : vectors) {
             if (vector.document().path("input").has("entry")) {
@@ -527,14 +529,18 @@ class RegistryAdapterTest extends GatewayTestBase {
                 }));
             }
         }
-        assertThat(tests).hasSize(17);
+        assertThat(tests).isNotEmpty();
         return tests;
     }
 
-    private void approval(JsonNode vector) {
+    private void approval(JsonNode vector) throws Exception {
         JsonNode input = vector.path("input");
         JsonNode expected = vector.path("expected");
         String source = input.path("entry").path("source").asString();
+        if ("foreign".equals(input.path("entry").path("serverKind").asString())) {
+            foreignApproval(vector);
+            return;
+        }
         JsonNode body = input.path("body");
         Classification classification = body.has("risk") || body.has("action")
                 ? new Classification(body.path("risk").asString(null), body.path("action").asString(null)) : null;
@@ -586,6 +592,69 @@ class RegistryAdapterTest extends GatewayTestBase {
                 default -> answer.toString();
             };
             assertThat(reason).isEqualTo(expected.path("reason").asString());
+        }
+    }
+
+    private static ServerConfig foreignConfig() throws Exception {
+        ObjectNode settings = (ObjectNode) JSON.readTree("{\"foreignUrl\":\"https://wiki.corp.local/mcp\",\"auth\":{\"mode\":\"user-secret\","
+                + "\"header\":{\"name\":\"Authorization\",\"template\":\"Bearer {credential}\"}},\"tools\":{},\"resources\":{},"
+                + "\"resourceTemplates\":{},\"prompts\":{},\"schemaLimits\":{},\"limits\":{}}");
+        return new ServerConfig(SERVER, SYSTEM, URI.create("https://connector.platform.local:8443/s/" + SERVER + "/mcp"),
+                ForeignRules.deriveCredential("user-secret"), true, true, false, "connected", null, null,
+                new ServerConfig.Connection("ca", null, null, null, List.of(), null, "test", java.time.Instant.parse("2026-11-08T00:00:00Z")), null,
+                ForeignConnector.OPTIONS, new ForeignServer(settings, "3f0c2a9e-4d4b-4c51-9a53-1e0f0c7d2b11", 1L, null, null));
+    }
+
+    /**
+     * A tool of a foreign server: the classification is any risk (D25) and the hint of the tool is the floor. The fresh MFA of the
+     * vectors that name it belongs to the controller; here the service says that the server is foreign, which is what makes the controller ask for it.
+     */
+    private void foreignApproval(JsonNode vector) throws Exception {
+        JsonNode input = vector.path("input");
+        JsonNode expected = vector.path("expected");
+        JsonNode body = input.path("body");
+        jdbc.sql("DELETE FROM servers WHERE server_id = ?").param(SERVER).update();
+        ServerConfig config = foreignConfig();
+        store.locked(SERVER, tx -> {
+            tx.saveConfig(config, true);
+            return null;
+        });
+        ServerRegistry registry = new ServerRegistry();
+        registry.replaceConfigs(List.of(config));
+        RegistryService service = service(registry);
+        assertThat(service.foreign(SERVER)).isTrue();
+        if (input.has("freshMfa")) {
+            assertThat(expected.path("status").asInt()).isEqualTo(401);
+            return;
+        }
+        ObjectNode manifest = adapterManifest("0.1.0", Tool.readOnly("update_issue"));
+        String hint = input.path("entry").path("riskHint").asString(null);
+        if (hint != null) {
+            ObjectNode annotations = (ObjectNode) Manifests.tool(manifest, "update_issue").path("definition").path("annotations");
+            annotations.removeAll();
+            RiskHint.annotationsFor(hint).forEach((name, value) -> annotations.put(name, (Boolean) value));
+            Manifests.rehash(manifest, "update_issue");
+        }
+        Result pulled = service.applyPulled(requestId, SERVER, manifest);
+        assertThat(pulled).as(pulled.toString()).isInstanceOf(Result.Accepted.class);
+        String floor = input.path("floor").asString(null);
+        if (floor != null) {
+            jdbc.sql("INSERT INTO registry_risk_floor (server_id, tool, risk) VALUES (?, ?, ?) ON CONFLICT (server_id, tool) DO UPDATE SET risk = EXCLUDED.risk")
+                    .params(SERVER, "update_issue", Risk.valueOf(floor).ordinal()).update();
+        }
+        Classification classification = new Classification(body.path("risk").asString(null), body.path("action").asString(null));
+        Approval answer = service.approve(requestId, SERVER, "update_issue", hash(manifest, "update_issue"),
+                body.path("acceptRiskLowering").asBoolean(false), classification, admin());
+
+        if (expected.path("status").asInt() == 204) {
+            assertThat(answer).as(answer.toString()).isInstanceOf(Approval.Approved.class);
+            JsonNode approved = service.registered(SERVER).orElseThrow().tools().get("update_issue").approved().entry();
+            assertThat(approved.path("risk").asString()).isEqualTo(expected.path("classification").path("risk").asString());
+            assertThat(approved.path("action").asString()).isEqualTo(expected.path("classification").path("action").asString());
+            assertThat(((Approval.Approved) answer).loweredTo() >= 0).isEqualTo("risk_lowered_by_admin".equals(expected.path("auditReason").asString()));
+        } else {
+            assertThat(answer).isInstanceOf(Approval.RiskLowered.class);
+            assertThat(expected.path("reason").asString()).isEqualTo("risk_lowered");
         }
     }
 

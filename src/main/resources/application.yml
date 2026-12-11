@@ -123,6 +123,9 @@ gateway:
   servers:
     # PEM file with CA certificates that the ca trust accepts besides the default trust store of the JVM.
     trusted-cas: ${MCP_SERVER_TRUSTED_CAS:}
+    # Directory of the operator with the files <credentialRef>.json that hold the credentials of an intermediary gateway or reverse proxy in front
+    # of a server, each bound to the origins it may be sent to. Every replica mounts the same directory; it holds these files only.
+    bound-secrets-dir: ${MCP_BOUND_SECRETS_DIR:}
     # More addresses and ranges that are never connected to (comma-separated, for example 10.9.0.0/16,203.0.113.7).
     refused-addresses: ${MCP_SERVER_REFUSED_ADDRESSES:}
     # Development stack only (DevstackGuard): test servers listen on the loopback interface, which the address check refuses.
@@ -132,6 +135,14 @@ gateway:
     policy-data-push-interval: ${MCP_SERVER_POLICY_DATA_PUSH_INTERVAL:60s}
     loop-poll: ${MCP_SERVER_LOOP_POLL:1s}
     refresh-interval: ${MCP_SERVER_REFRESH_INTERVAL:5s}
+  # The connector, through which every foreign server is reached. Without MCP_CONNECTOR_URL a foreign server cannot be added.
+  connector:
+    # Address without a trailing slash; a foreign server is at <url>/s/<serverId>/mcp. https with the ca trust unless plain http is allowed.
+    url: ${MCP_CONNECTOR_URL:}
+    # http to the connector; only in Compose, inside the Docker network of the gateway (the credential of a user travels this leg).
+    allow-plain-http: ${MCP_CONNECTOR_ALLOW_PLAIN_HTTP:false}
+    # How long the first catalog of a foreign server is waited for when one is added.
+    catalog-wait: ${MCP_CONNECTOR_CATALOG_WAIT:30s}
   registry:
     bootstrap-from-server: ${MCP_REGISTRY_BOOTSTRAP:false}
     definition-check-ttl: ${MCP_REGISTRY_DEFINITION_CHECK_TTL:30s}

@@ -63,6 +63,10 @@ public final class GatewayTestEnvironment {
     public final SSLContext gatewayClientTls;
     /** The CA bundle the gateway adds to its server trust (MCP_SERVER_TRUSTED_CAS): the internal CA of the tests. */
     public final Path serverCas;
+    /** MCP_BOUND_SECRETS_DIR of the gateway under test: the files of intermediaries that a test writes and removes. */
+    public final Path boundSecrets;
+    /** The connector of the gateway under test (MCP_CONNECTOR_URL), plain http on the loopback interface. */
+    public final ConnectorStub connector;
     private final java.util.Map<Integer, String> fingerprints = new java.util.concurrent.ConcurrentHashMap<>();
     /** Client TLS identities for the admin API: the BFF, another component of the internal CA, a foreign CA. */
     public final SSLContext bffTls;
@@ -98,6 +102,8 @@ public final class GatewayTestEnvironment {
         Path gitlabKeystore = pki.issue("gitlab.p12", "mcp-gitlab", List.of("127.0.0.1", "localhost"), true, false);
         Path confluenceKeystore = pki.issue("confluence.p12", "mcp-confluence", List.of("127.0.0.1", "localhost"), true, false);
         serverCas = pki.caPem("server-cas");
+        boundSecrets = Files.createDirectory(dir.resolve("bound-secrets"));
+        connector = new ConnectorStub();
         Path bffKeystore = pki.issue("bff.p12", "mcp-portal-bff", List.of(), false, true);
         Path scraperKeystore = pki.issue("scraper.p12", "mcp-prometheus", List.of(), false, true);
         Path opensearchKeystore = pki.issue("opensearch.p12", "mcp-opensearch", List.of("127.0.0.1", "localhost"), true, false);
@@ -175,8 +181,13 @@ public final class GatewayTestEnvironment {
 
     /** As above on a port that was used before: the same address with a new certificate, as a renewal or a replacement looks to the gateway. */
     public TestMcpServer startServer(String serverId, int port) throws Exception {
+        return startServer(serverId, "/mcp", port);
+    }
+
+    /** As above with the MCP endpoint at {@code path}, for a server whose address has a longer path (behind an intermediary that routes by it). */
+    public TestMcpServer startServer(String serverId, String path, int port) throws Exception {
         Path keystore = pki.issue(serverId + "-runtime-" + System.nanoTime() + ".p12", serverId, List.of("127.0.0.1", "localhost"), true, false);
-        TestMcpServer started = new TestMcpServer(new TestMcpServer.Config(serverId, "/mcp", "https://mcp-gateway.internal", false, null, gatewayKeys),
+        TestMcpServer started = new TestMcpServer(new TestMcpServer.Config(serverId, path, "https://mcp-gateway.internal", false, null, gatewayKeys),
                 Tls.fromPkcs12(keystore, pki.truststore(), TestPki.PASSWORD), new InetSocketAddress("127.0.0.1", port)).start();
         fingerprints.put(started.port(), TestPki.fingerprint(keystore));
         return started;
@@ -410,6 +421,10 @@ public final class GatewayTestEnvironment {
         // address check refuses unless the devstack allows it. The loop looks at its timers often, and refresh has no pause (its limit has a test of its own).
         registry.add("gateway.servers.trusted-cas", serverCas::toString);
         registry.add("gateway.servers.allow-loopback", () -> "true");
+        registry.add("gateway.servers.bound-secrets-dir", boundSecrets::toString);
+        registry.add("gateway.connector.url", connector::url);
+        registry.add("gateway.connector.allow-plain-http", () -> "true");
+        registry.add("gateway.connector.catalog-wait", () -> "1s");
         registry.add("gateway.servers.loop-poll", () -> "200ms");
         registry.add("gateway.servers.refresh-interval", () -> "0s");
         // The shared context takes the manifests of the servers once, at start (TestServers); a server added later by a test waits for its own

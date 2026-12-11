@@ -18,7 +18,7 @@ import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
 
 /**
- * In-memory cache of resolved credentials, key (sub, system, scopes) (ws-05 item 8). An entry lives at most
+ * In-memory cache of resolved credentials, key (sub, system, scopes, agent) (ws-05 item 8). An entry lives at most
  * {@code min(cacheTtlSeconds, maxTtl, expiresAt)} and is not served after that; a timer removes expired entries from the map
  * at most {@code sweepInterval} (10 s) later whether or not they are read again. That drops the reference only: the bytes of the
  * credential stay on the heap until the next garbage collection (and are not zeroed, a String cannot be), so a heap dump can still
@@ -27,7 +27,15 @@ import io.micrometer.core.instrument.MeterRegistry;
  */
 public final class CredentialCache implements AutoCloseable {
 
-    public record Key(String sub, String system, List<String> scopes) {
+    /**
+     * {@code agent}: the broker judges an agent by {@code pty} (CC-261), so a credential it gave the same {@code sub} as a person (a client
+     * classified as human before its registry entry existed) must not reach the agent without that judgement, nor the other way round.
+     */
+    public record Key(String sub, String system, List<String> scopes, boolean agent) {
+
+        public Key(String sub, String system, List<String> scopes) {
+            this(sub, system, scopes, false);
+        }
     }
 
     private record Entry(Credential credential, Instant expiresAt) {

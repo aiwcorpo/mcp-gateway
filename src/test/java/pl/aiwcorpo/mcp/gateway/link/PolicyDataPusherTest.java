@@ -52,9 +52,9 @@ class PolicyDataPusherTest {
         when(policies.snapshot()).thenAnswer(call -> new PolicyService.Snapshot(revision.get(), ResourceTypes.empty(), ScopeMapping.empty(), null,
                 List.of(), Map.of(), Map.of(), List.of(), null));
         when(policies.dataFor("mcp-jira")).thenAnswer(call -> Optional.of(new PolicyService.ServerData(revision.get(), "sha256:" + "a".repeat(64),
-                ScopeMapping.empty(), List.of("claude-code"), List.of())));
+                ScopeMapping.empty(), List.of("claude-code"), List.of(), List.of("agent-reports"))));
         ServerLinks links = mock(ServerLinks.class);
-        when(links.pushPolicyData(any(), eq("mcp-jira"), any(), any(), anyLong(), any())).thenAnswer(call -> {
+        when(links.pushPolicyData(any(ServerLinks.Target.class), eq("mcp-jira"), any(), any(), anyLong(), any())).thenAnswer(call -> {
             pushed.add(call.getArgument(4));
             bodies.add(call.getArgument(5));
             return new ServerLinks.Push(delivered.get(), delivered.get() ? 200 : 0, null, delivered.get() ? null : ServerLinks.Failure.UNREACHABLE);
@@ -150,5 +150,40 @@ class PolicyDataPusherTest {
         assertThat(pushed).containsExactly(7L);
         delivered.set(false);
         assertThat(pusher.push(servers.find("mcp-jira").orElseThrow())).isFalse();
+    }
+
+    private void manifestOf(String contractsVersion) {
+        servers.apply("mcp-jira", new ServerRegistry.Applied("1.2.3", Map.of(), Map.of(), true, true, Map.of(), contractsVersion, null));
+    }
+
+    @Test
+    void theActiveAgentsGoOnlyToAServerWhoseManifestIsEightZeroZeroOrNewer() {
+        manifestOf("8.0.0");
+        tickAndWait(1);
+        assertThat(bodies.getLast().path("allowedAgentClients").toString()).isEqualTo("[\"agent-reports\"]");
+
+        for (String older : new String[] {null, "7.2.0", "8.0.0-rc.1", "8.0"}) {
+            bodies.clear();
+            pushed.clear();
+            manifestOf(older);
+            after(Duration.ofSeconds(61));
+            tickAndWait(1);
+            assertThat(bodies.getLast().has("allowedAgentClients")).as("contractsVersion %s", older).isFalse();
+            assertThat(bodies.getLast().has("allowedClients")).isTrue();
+        }
+    }
+
+    @Test
+    void aManifestThatBeginsToNameEightZeroZeroIsPushedAgainWithoutANewRevision() {
+        manifestOf(null);
+        tickAndWait(1);
+        assertThat(bodies.getLast().has("allowedAgentClients")).isFalse();
+
+        manifestOf("8.0.0");
+        after(Duration.ofSeconds(1));
+        tickAndWait(2);
+
+        assertThat(bodies.getLast().path("allowedAgentClients").toString()).isEqualTo("[\"agent-reports\"]");
+        assertThat(pushed).containsExactly(1L, 1L);
     }
 }

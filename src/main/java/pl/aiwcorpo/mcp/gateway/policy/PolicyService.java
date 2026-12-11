@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
@@ -30,6 +31,7 @@ import pl.aiwcorpo.mcp.cedar.entities.PolicyFragments;
 import pl.aiwcorpo.mcp.cedar.entities.ResourceTypes;
 import pl.aiwcorpo.mcp.cedar.entities.ScopeMapping;
 import pl.aiwcorpo.mcp.gateway.audit.AuditEvent;
+import pl.aiwcorpo.mcp.gateway.agent.AgentClient;
 import pl.aiwcorpo.mcp.gateway.audit.AuditLog;
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
 import pl.aiwcorpo.mcp.gateway.registry.Outcome;
@@ -67,11 +69,17 @@ public final class PolicyService implements PolicySource {
      * {@code mapping} and {@code gatewayPolicies} are empty. {@code revision} is 0 before the first load.
      */
     public record Snapshot(long revision, ResourceTypes types, ScopeMapping mapping, PolicySet gatewayPolicies, List<String> allowedClients,
-                           Map<String, String> namespaces, Map<String, String> approvedHashes, List<PolicyOverride> overrides, String error) {
+                           Map<String, String> namespaces, Map<String, String> approvedHashes, List<PolicyOverride> overrides, String error,
+                           List<String> allowedAgentClients) {
+
+        public Snapshot(long revision, ResourceTypes types, ScopeMapping mapping, PolicySet gatewayPolicies, List<String> allowedClients,
+                        Map<String, String> namespaces, Map<String, String> approvedHashes, List<PolicyOverride> overrides, String error) {
+            this(revision, types, mapping, gatewayPolicies, allowedClients, namespaces, approvedHashes, overrides, error, List.of());
+        }
 
         static Snapshot unavailable(List<String> allowedClients) {
             return new Snapshot(0, ResourceTypes.empty(), ScopeMapping.empty(), null, allowedClients, Map.of(), Map.of(), List.of(),
-                    "not loaded");
+                    "not loaded", List.of());
         }
 
         public boolean usable() {
@@ -79,9 +87,17 @@ public final class PolicyService implements PolicySource {
         }
     }
 
-    /** What a server gets pushed with {@code POST /.well-known/mcp-policy-data} (C14). */
+    /**
+     * What a server gets pushed with {@code POST /.well-known/mcp-policy-data} (C14). {@code allowedAgentClients} are the active agents;
+     * whether the server is told of them depends on its contractsVersion and is decided where the document is built.
+     */
     public record ServerData(long revision, String approvedPoliciesHash, ScopeMapping scopeMapping, List<String> allowedClients,
-                             List<PolicyOverride> overrides) {
+                             List<PolicyOverride> overrides, List<String> allowedAgentClients) {
+
+        public ServerData(long revision, String approvedPoliciesHash, ScopeMapping scopeMapping, List<String> allowedClients,
+                          List<PolicyOverride> overrides) {
+            this(revision, approvedPoliciesHash, scopeMapping, allowedClients, overrides, List.of());
+        }
     }
 
     /** The scope mapping document and its ETag. */
@@ -94,12 +110,20 @@ public final class PolicyService implements PolicySource {
     private final String componentId;
     private final JsonMapper json;
     private final List<String> allowedClients;
+    private final Supplier<List<AgentClient>> agents;
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
     private volatile Snapshot snapshot;
     private String lastError;
 
     public PolicyService(RegistryStore store, PolicyDataStore data, AuditLog audit, String componentId, JsonMapper json,
                          List<String> allowedClients) {
+        this(store, data, audit, componentId, json, allowedClients, List::of);
+    }
+
+    /** @param agents the agent registry as stored; read in the same snapshot as the revision, so a revision never names agents of another one */
+    public PolicyService(RegistryStore store, PolicyDataStore data, AuditLog audit, String componentId, JsonMapper json,
+                         List<String> allowedClients, Supplier<List<AgentClient>> agents) {
+        this.agents = agents;
         this.store = store;
         this.data = data;
         this.audit = audit;
@@ -148,16 +172,18 @@ public final class PolicyService implements PolicySource {
     /** Reads the policy data again. A failure of the database leaves the snapshot as it is and is thrown to the caller, which tries again. */
     public synchronized void reload() {
         record Read(PolicyDataStore.State state, List<PolicyOverride> overrides, Map<String, StoredPolicies> policies,
-                    List<ServerConfig> configs) {
+                    List<ServerConfig> configs, List<AgentClient> agents) {
         }
         // One read: a writer raises the revision in the transaction of its change, so all of this belongs to one revision.
-        Read read = store.consistentRead(() -> new Read(data.state(), data.overrides(), store.allPolicies(), store.configs()));
+        Read read = store.consistentRead(() -> new Read(data.state(), data.overrides(), store.allPolicies(), store.configs(), agents.get()));
         PolicyDataStore.State state = read.state();
         List<PolicyOverride> overrides = read.overrides();
         Map<String, StoredPolicies> policies = read.policies();
         Set<String> registered = new LinkedHashSet<>();
         read.configs().forEach(config -> registered.add(config.serverId()));
         List<String> clients = state.allowedClients().isBlank() ? allowedClients : List.of(state.allowedClients().split(","));
+        List<String> activeAgents = read.agents().stream().filter(agent -> !agent.suspended()).map(AgentClient::clientId)
+                .collect(java.util.stream.Collectors.toCollection(TreeSet::new)).stream().toList();
         Snapshot before = snapshot;
         Snapshot next;
         List<ScopeMapping.Ignored> ignored = List.of();
@@ -175,7 +201,7 @@ public final class PolicyService implements PolicySource {
                 }
             });
             next = new Snapshot(state.revision(), types, mapping, gateway, clients, Map.copyOf(namespaces), Map.copyOf(hashes),
-                    List.copyOf(overrides), null);
+                    List.copyOf(overrides), null, activeAgents);
         } catch (RuntimeException e) {
             String why = e.getClass().getSimpleName() + ": " + e.getMessage();
             log.error("the policy data of revision {} cannot be used, every decision is a deny: {}", state.revision(), why);
@@ -185,7 +211,7 @@ public final class PolicyService implements PolicySource {
                         .outcome("error", "internal_error").policyRevision(state.revision()));
             }
             next = new Snapshot(state.revision(), ResourceTypes.empty(), ScopeMapping.empty(), null, clients, Map.of(), Map.of(),
-                    List.of(), why);
+                    List.of(), why, List.of());
         }
         if (next.error() == null) {
             lastError = null;
@@ -262,7 +288,7 @@ public final class PolicyService implements PolicySource {
         ScopeMapping mapping = namespace == null ? ScopeMapping.empty() : now.mapping().forNamespace(namespace);
         List<PolicyOverride> own = now.overrides().stream()
                 .filter(o -> o.target().equals(serverId) || PolicyOverride.ALL_SERVERS.equals(o.target())).toList();
-        return Optional.of(new ServerData(now.revision(), now.approvedHashes().get(serverId), mapping, now.allowedClients(), own));
+        return Optional.of(new ServerData(now.revision(), now.approvedHashes().get(serverId), mapping, now.allowedClients(), own, now.allowedAgentClients()));
     }
 
     // ---- scope mapping ----

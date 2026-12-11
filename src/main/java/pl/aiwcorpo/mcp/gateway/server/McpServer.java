@@ -11,10 +11,39 @@ import java.util.Optional;
  *
  * @param connection the approved trust (tlsMode and fingerprint), null while none is approved
  * @param primitives the approved resources, templates and prompts next to the tools
+ * @param options    how the gateway reaches the server beyond its address (header of the internal JWT, intermediary, well-known location)
+ * @param foreign    the server is a foreign one, reached through the connector; {@code connection} is then the trust of the leg to the connector
+ * @param approved   the connection is approved: for a foreign server the leg from the connector to the foreign server, which is not {@code connection}
+ * @param noneAgentsRefused a foreign server in the authentication mode none whose administrator did not allow agents: no credential is resolved for
+ *                          it, so the broker cannot judge an agent and the gateway refuses it
  */
 public record McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled,
                         CredentialPolicy credential, Map<String, ToolDefinition> tools, boolean adapter,
-                        pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection, Primitives primitives) {
+                        pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection, Primitives primitives,
+                        pl.aiwcorpo.mcp.gateway.link.ConnectionOptions options, boolean foreign, boolean approved, boolean noneAgentsRefused) {
+
+    public McpServer {
+        options = options == null ? pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.DEFAULT : options;
+    }
+
+    public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
+                     Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection,
+                     Primitives primitives, pl.aiwcorpo.mcp.gateway.link.ConnectionOptions options, boolean foreign, boolean approved) {
+        this(serverId, system, internalUrl, version, enabled, credential, tools, adapter, connection, primitives, options, foreign, approved, false);
+    }
+
+    public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
+                     Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection,
+                     Primitives primitives, pl.aiwcorpo.mcp.gateway.link.ConnectionOptions options) {
+        this(serverId, system, internalUrl, version, enabled, credential, tools, adapter, connection, primitives, options, false, connection != null);
+    }
+
+    public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
+                     Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection,
+                     Primitives primitives) {
+        this(serverId, system, internalUrl, version, enabled, credential, tools, adapter, connection, primitives,
+                pl.aiwcorpo.mcp.gateway.link.ConnectionOptions.DEFAULT);
+    }
 
     public McpServer(String serverId, String system, URI internalUrl, String version, boolean enabled, CredentialPolicy credential,
                      Map<String, ToolDefinition> tools, boolean adapter, pl.aiwcorpo.mcp.gateway.registry.ServerConfig.Connection connection) {
@@ -34,7 +63,7 @@ public record McpServer(String serverId, String system, URI internalUrl, String 
     }
 
     public boolean connectionApproved() {
-        return connection != null;
+        return approved;
     }
 
     public String toolPrefix() {

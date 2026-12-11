@@ -30,6 +30,10 @@ public final class InternalTokenIssuer {
 
     public static final String CALL = "call";
     public static final String POLICY_DATA = "policy-data";
+    public static final String CONNECTOR_CONFIG = "connector-config";
+
+    /** The value of {@code pty} for an autonomous agent; a human carries no {@code pty}, and {@code user} is not a valid value. */
+    public static final String AGENT = "agent";
 
     private final SigningKeys keys;
     private final String issuer;
@@ -65,6 +69,8 @@ public final class InternalTokenIssuer {
     /**
      * As above with the claim {@code resource} (CC-260): the URI a {@code resources/read} asks for, which the server must find equal to
      * {@code params.uri}. At most one of {@code tool} and {@code resource}; a token for a resource carries no classification.
+     * An agent gets {@code pty: agent}. Only a receiver at contractsVersion 8.0.0 or later may be sent it, so the senders ({@code UpstreamSessions},
+     * {@code BrokerClient}) refuse an agent before they build a token for an older one.
      */
     public String forUser(String audience, GatewayUser user, String tool, String resource, String requestId, String risk, String action) {
         if (tool != null && resource != null) {
@@ -75,6 +81,9 @@ public final class InternalTokenIssuer {
                 .claim("usr", user.username())
                 .claim("grp", user.mcpGroups())
                 .claim("azp", user.client());
+        if (user.isAgent()) {
+            claims.claim("pty", AGENT);
+        }
         if (tool != null) {
             claims.claim("tool", tool);
             if (fits(risk, action)) {
@@ -105,6 +114,14 @@ public final class InternalTokenIssuer {
     /** The push of policy data: {@code prv} is the revision of the body that goes with the token, not the revision this instance last read. */
     public String forPolicyData(String audience, String requestId, long revision) {
         return service(audience, requestId, POLICY_DATA, revision);
+    }
+
+    /**
+     * The push and the removal of the configuration of a foreign server at the connector: the service variant, {@code aud} the serverId of the path,
+     * {@code prv} the revision of the body (for the removal the last revision of the gateway).
+     */
+    public String forConnectorConfig(String audience, String requestId, long revision) {
+        return service(audience, requestId, CONNECTOR_CONFIG, revision);
     }
 
     private String service(String audience, String requestId, String use, long revision) {

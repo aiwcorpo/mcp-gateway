@@ -30,7 +30,7 @@ public final class PolicyDataPusher implements DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(PolicyDataPusher.class);
 
-    private record Last(long revision, long atNanos, boolean delivered) {
+    private record Last(long revision, long atNanos, boolean delivered, boolean agentClients) {
     }
 
     private final PolicyService policies;
@@ -69,12 +69,15 @@ public final class PolicyDataPusher implements DisposableBean {
         try {
             Optional<PolicyService.ServerData> data = policies.dataFor(server.serverId());
             if (data.isEmpty()) {
-                last.put(server.serverId(), new Last(0, nanos.getAsLong(), false));
+                last.put(server.serverId(), new Last(0, nanos.getAsLong(), false, false));
                 return false;
             }
-            ServerLinks.Push result = links.pushPolicyData(server.internalUrl(), server.serverId(), server.connection().tlsMode(),
-                    server.connection().fingerprint(), data.get().revision(), PolicyDataDocument.of(json, data.get()));
-            Last before = last.put(server.serverId(), new Last(data.get().revision(), nanos.getAsLong(), result.delivered()));
+            String contractsVersion = server.primitives().contractsVersion();
+            ServerLinks.Push result = links.pushPolicyData(new ServerLinks.Target(server.serverId(), server.internalUrl(), server.options()),
+                    server.serverId(), server.connection().tlsMode(), server.connection().fingerprint(), data.get().revision(),
+                    PolicyDataDocument.of(json, data.get(), contractsVersion));
+            Last before = last.put(server.serverId(), new Last(data.get().revision(), nanos.getAsLong(), result.delivered(),
+                    PolicyDataDocument.takesAgentClients(contractsVersion)));
             boolean wasDown = before != null && !before.delivered();
             if (!result.delivered()) {
                 // One line when a server stops taking the data, not one at every retry of a server that stays down.
@@ -89,7 +92,7 @@ public final class PolicyDataPusher implements DisposableBean {
             return result.delivered();
         } catch (RuntimeException e) {
             log.warn("policy data of {} not pushed: {}", server.serverId(), e.getClass().getName());
-            last.put(server.serverId(), new Last(0, nanos.getAsLong(), false));
+            last.put(server.serverId(), new Last(0, nanos.getAsLong(), false, false));
             return false;
         }
     }
@@ -102,7 +105,7 @@ public final class PolicyDataPusher implements DisposableBean {
             Set<String> present = ConcurrentHashMap.newKeySet();
             for (McpServer server : servers.all()) {
                 present.add(server.serverId());
-                if (!server.connectionApproved() || !server.enabled() || !due(last.get(server.serverId()), revision, now)) {
+                if (!server.connectionApproved() || !server.enabled() || !due(last.get(server.serverId()), revision, now, server)) {
                     continue;
                 }
                 if (inFlight.add(server.serverId())) {
@@ -121,7 +124,7 @@ public final class PolicyDataPusher implements DisposableBean {
         }
     }
 
-    private boolean due(Last previous, long revision, long now) {
+    private boolean due(Last previous, long revision, long now, McpServer server) {
         if (previous == null) {
             return true;
         }
@@ -129,7 +132,9 @@ public final class PolicyDataPusher implements DisposableBean {
         if (!previous.delivered()) {
             return age.compareTo(retryAfterFailure) >= 0;
         }
-        return previous.revision() != revision || age.compareTo(period) >= 0;
+        // A manifest that newly names 8.0.0 changes the document without a new revision.
+        return previous.revision() != revision || previous.agentClients() != PolicyDataDocument.takesAgentClients(server.primitives().contractsVersion())
+                || age.compareTo(period) >= 0;
     }
 
     @Override

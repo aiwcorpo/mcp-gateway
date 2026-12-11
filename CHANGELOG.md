@@ -5,10 +5,90 @@ integration builds tag the image `m6-<short sha>`.
 
 ## Unreleased
 
+- Installation profile and confirmation levels (contracts 9.0.0): `MCP_DEPLOYMENT_PROFILE` is `enterprise` (the default, nothing changes) or `cloud`,
+  the same value as for the broker and the portal; an unknown value stops the start (`deployment_profile_invalid`). The levels are `none`, `destructive`
+  (a code for `DESTRUCTIVE` only) and `writes` (a code for `UPDATE` and `DESTRUCTIVE`, as before). A call follows the floor, default and user choice of
+  the security settings in force below, which start from `writes`, `writes`, `false` in `enterprise` and `destructive`, `destructive`, `true` in `cloud`.
+  `GET` and `PUT /admin/v1/me/confirmation-level` show and set the level of the calling user: only while the user choice is on (`409
+  confirmation_level_fixed` otherwise), never below the floor (`422 confirmation_level_below_floor`), and a change that lowers the level needs a fresh MFA
+  (`401 step_up_required`). The level of a user is `max(floor, choice ?? default)` with the user choice; without it a stored choice below the default
+  stops counting and one above it stays, so switching the choice off never lowers anyone. `tools/list`, the catalog and `tools/call` follow the level of
+  the caller; an `UPDATE` or `DESTRUCTIVE` call that runs without a code because the level does not ask for one is audited as `tool_call` with reason
+  `confirmation_not_required`. Agents keep their ceiling and the code rule of `writes` at every level. A stored choice that cannot be read counts as
+  `writes`. The offboarding purge removes a user's choice. TTL, attempts and the binding of a code are unchanged. Migration `V22`.
+- Security settings (contracts 9.0.0): `GET` and `PUT /admin/v1/settings/security` read and write one stored document with the window of the fresh MFA
+  (`adminMfaMaxAge`, 300 to 900 s), the confirmation floor, default and user choice, `requireMfaForAllApprovals` and
+  `autoAcceptDescriptionChanges`, with `ETag` and `If-Match` (`428`, `412`), inside bounds that the response lists. A write that loosens anything needs a
+  fresh MFA judged with the window in force before the write. The fixed 300 s of the fresh MFA is gone: every operation that asks for it uses the stored
+  window, on the next request of every instance. With `requireMfaForAllApprovals` every approval of a tool, resource, resource template and prompt needs a
+  fresh MFA. Migration `V21`. New operator settings: `MCP_DEPLOYMENT_PROFILE`, `MCP_ADMIN_MFA_MAX_AGE_CAP`, `MCP_ADMIN_MFA_OFF` (dev mode only, the
+  gateway refuses to start with it otherwise), `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED` and `MCP_CONFIRMATION_FLOOR`, `MCP_CONFIRMATION_DEFAULT`,
+  `MCP_CONFIRMATION_USER_CHOICE` as starting values; what they forbid is described in the next entry. Nothing changes at start for an installation that sets nothing, but in `enterprise` an administrator can now loosen the settings (next entry). At start the gateway writes a
+  stored value that is outside the bounds back inside them and audits it as `security_settings_clamped`; changes are `security_settings_changed` with
+  `settingsBefore` and `settingsAfter`.
+- Operators: in the `enterprise` profile the administrator, not an environment variable, now opens the user choice, the automatic acceptance of
+  description changes and a confirmation floor and default lowered down to `none`. Each of these still needs a fresh MFA and is audited. The variables
+  changed meaning from "opens" to "may forbid": `MCP_CONFIRMATION_USER_CHOICE=false` and `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED=false` set explicitly keep the
+  switch closed (`422` `confirmation_user_choice_not_allowed`, `auto_accept_not_allowed`), and an explicitly set `MCP_CONFIRMATION_FLOOR` stays the lowest
+  floor an administrator can write (`confirmation_floor_below_minimum`). The starting values are unchanged (floor and default `writes`, user choice off,
+  automatic acceptance off), so an installation that sets nothing behaves as before until an administrator changes the document. Before upgrading, if
+  you rely on the old lock, set `MCP_CONFIRMATION_USER_CHOICE=false` and `MCP_DESCRIPTION_AUTO_ACCEPT_ALLOWED=false` and set `MCP_CONFIRMATION_FLOOR=writes`
+  explicitly; `MCP_CONFIRMATION_DEFAULT` is only a starting value and is held at the floor or above anyway. `MCP_CONFIRMATION_USER_CHOICE=true` still also starts the choice switched on.
+- With `autoAcceptDescriptionChanges` on, a pending tool, resource, resource template or prompt whose only difference from the approved definition is
+  `title` or `description` is approved by the gateway (audit `description_change_auto_approved`, `definitionHashBefore` and `definitionHash`, no actor). Off by
+  default. Tool descriptions are read by the model, so this accepts a text nobody has read: check it before switching it on. It never applies to a first
+  approval, to any other changed member, to a rising risk or hint, to hidden characters, while policies wait or are presented changed together with the text,
+  or while `requireMfaForAllApprovals` is on. At most 10 such approvals per server per minute; the rest waits for an administrator.
+- A tool whose approved risk is `UPDATE` or `DESTRUCTIVE` can be marked to always need a confirmation code: `PUT` and `DELETE
+  /admin/v1/registry/servers/{serverId}/tools/{tool}/always-confirm`, `GET /admin/v1/always-confirm`, `alwaysConfirm` in the registry list. Removing the
+  mark needs a fresh MFA. The marks are stored (migration `V21`). A call to a marked tool needs a code at every confirmation level, in `tools/list`,
+  the catalog and `tools/call`; when the marks cannot be read every `UPDATE` and `DESTRUCTIVE` tool needs one.
+- The registry list shows `riskLowered` for a pending tool of a foreign server only when its `riskHint` is below the floor of the name.
+- The internal JWT of an autonomous agent carries `pty: agent`, to servers and to the broker; a person's token is unchanged. It is sent only to a
+  server whose approved manifest has `contractsVersion` 8.0.0 or later and to a broker confirmed at 8.0.0 or later in `MCP_BROKER_CONTRACTS_VERSION`
+  (empty by default). A `tools/call` of an agent to any other receiver is not sent: `upstream_unavailable`, audit reason
+  `contracts_version_unsupported`, decision deny. An agent's `tools/list` leaves out such a server. A tool or resource template that needs a credential
+  is no longer refused to an agent by the gateway; the broker decides. Its `403 principal_not_eligible`, and a `409 credential_required`, reach the
+  agent as `access_denied` (`principal_not_eligible` in the audit), never as a link to the portal. A tool that needs a confirmation stays refused.
+  The credential cache keeps what the broker gave an agent apart from what it gave a person with the same `sub`, so a cached credential
+  never skips the broker's judgement of the agent.
+- Foreign servers (contracts 9.0.0): a server of kind `foreign` is registered with `POST /admin/v1/foreign-servers` and reached through the
+  connector, one process that talks to the foreign MCP server on behalf of the gateway. `GET` and `PATCH /admin/v1/foreign-servers/{serverId}` show
+  and change it (`If-Match` as for any server); approving its connection, refreshing it and removing it use `/admin/v1/servers`. The add and a change
+  need a fresh MFA (a change that only switches the server off does not). The connection of a foreign server is the leg from the connector to the
+  foreign server, and the gateway never decides it from the leg to the connector. Without `MCP_CONNECTOR_URL` the add is refused with
+  `422 connector_not_configured`; servers that exist keep working. Audited as `admin_change` with `foreign_server_created`,
+  `foreign_server_updated` (with `changedFields`, names only), `foreign_none_agents_allowed_enabled` and `config_rejected`. A call to a
+  foreign server whose connector answers `409 config_missing` (or `503 connection_not_approved` while the connection is approved) pushes the
+  configuration and the policy data again and is repeated once in a new session; one push at a time per server. Agents are refused at a foreign
+  server in the mode `none` unless `noneAgentsAllowed` is set (`principal_not_eligible`, the same bytes as any other refusal). Not yet served for a
+  foreign server: `prompts/get` through the connector.
+- `adoptServer: true` in `POST /admin/v1/foreign-servers` takes over an existing server with `adapter: true` in place (fresh MFA, as for every add;
+  otherwise `422 adopt_not_applicable`): the row becomes `kind: foreign` at the address under the connector, with a new registration and no approved
+  connection (approve the one the connector saw), its entries stay, and the next manifest decides which of them keep their approval (an equal
+  definition hash does). Audited as `foreign_server_adopted`. An approved `READ_ONLY` whose write hint is higher goes back to pending with the hint as
+  floor.
+- The tools of a foreign server can be approved as `UPDATE` or `DESTRUCTIVE` (fresh MFA for every classification, a read included). The pending entry
+  shows `riskHint`, the audit event of the approval carries it, and the floor of a name holds the hint of every version of the tool. A server of kind
+  `server` behind an adapter stays read only.
+- New settings: `MCP_CONNECTOR_URL` (the address of the connector without a trailing slash, `https` with the same trust as `MCP_SERVER_TRUSTED_CAS`),
+  `MCP_CONNECTOR_ALLOW_PLAIN_HTTP` (`http` to the connector, for Compose inside the Docker network of the gateway; a user credential travels this leg, so
+  never set it with Helm) and `MCP_CONNECTOR_CATALOG_WAIT` (30 s). The gateway does not start when `MCP_CONNECTOR_URL` plus `/s/` and the longest server id
+  plus `/mcp` is longer than 255 characters. The address of a foreign server is computed from `MCP_CONNECTOR_URL` each time it is read, so a changed
+  URL needs no change of the data. The gateway does not start when foreign servers exist and `MCP_CONNECTOR_URL` is empty, and when
+  `MCP_SERVER_REFUSED_ADDRESSES` has more than 200 entries.
+- Flyway migration `V20__foreign_servers.sql` adds the columns `kind`, `foreign_config`, `config_id`, `config_revision`, `last_push_at` and
+  `foreign_observation` to `servers`. It only adds; every existing row stays `kind = 'server'`. It follows `V19__server_connection_options.sql`. An
+  older instance that runs next to a new one does not know a foreign server and would pull its manifest from the connector address as a native
+  server: add the first foreign server after every instance runs this version (no mixed versions while foreign servers exist).
+- `POST /admin/v1/servers` no longer takes a manifest with `source: adapter`: `422 manifest_invalid` with `manifestReason:
+  adapter_requires_foreign_registration`. Servers registered that way before keep working and cannot be taken over by this release. A manifest of a
+  server that needs no credential gives a `credential` of the registry without `type`.
+
 - Built on `mcp-contracts` 8.0.0 (a major release). Step 2 of the 8.0.0 rollout (CC-260) was the reading, storing and approval of the new
   manifest entries; this release also serves them: `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and
-  `prompts/get` on `/mcp` and `/s/<serverId>/mcp` (items below). The claims `pty`, `act` and the agent fields of the data pushed to servers are
-  still not emitted. Before upgrading, read the items below.
+  `prompts/get` on `/mcp` and `/s/<serverId>/mcp` (items below). The claim `pty` and `allowedAgentClients` in the data pushed to servers
+  are emitted (items above); `act` is not. Before upgrading, read the items below.
 - Flyway migration `V17__registry_primitives.sql` adds the tables `registry_primitives` and `kill_switches_primitive` (both removed with the
   row of their server) and the column `registry_servers.contracts_version`. It only adds; it approves and hides nothing, and it needs no
   downtime. An instance of 2.1.x that runs next to a new one ignores the new tables, but it does more than refuse a new manifest: the
@@ -57,10 +137,11 @@ integration builds tag the image `m6-<short sha>`.
   a static resource is a document of the catalogue and never calls the broker. The server must return exactly one item of `contents` with the
   requested `uri` and a `text`; a `blob` (`blob_not_supported`), another shape (`result_invalid`), an `input_required` result and more than
   `MCP_RESOURCE_MAX_BYTES` (1 MiB, `result_too_large`) are refused. The content is passed on as the server gave it. Agents read resources the
-  same way (`maxRisk` does not limit reading) but not a template with `credential.required`, whatever the credential type (service account and token exchange too, as for tools until the principal type is emitted); that read is refused as `Resource not found` with the audit reason `principal_not_eligible`.
+  same way (`maxRisk` does not limit reading); for a template with `credential.required` the broker judges the agent by `pty`, and its refusal
+  is `Resource not found` with the audit reason `principal_not_eligible`.
 - The claim `resource` (CC-260). `resources/read` goes to a server with `resource` equal to `params.uri` in its token, and to the broker's
   `resolve` for a template that needs a credential, and only when the receiver is known to take it: the `contractsVersion` of the approved
-  manifest of the server is at least 8.0.0, and for the broker `MCP_BROKER_CONTRACTS_VERSION` (new, empty by default) says it is. Otherwise
+  manifest of the server is at least 8.0.0, and for the broker `MCP_BROKER_CONTRACTS_VERSION` (empty by default) says it is. Otherwise
   nothing is sent: `-32603 upstream_unavailable` with the audit reason `contracts_version_unsupported`, and a server of an older contract has
   its resources and templates left out of the lists. Set `MCP_BROKER_CONTRACTS_VERSION=8.0.0` only after the broker was upgraded.
   The gate of the policy data (`409 policy_data_stale`, one push and one repeat) now also covers `resources/read`.
@@ -113,14 +194,11 @@ integration builds tag the image `m6-<short sha>`.
   account, preferably authenticated with `private_key_jwt`; the audience `mcp-gateway`; a mapper that adds the claim `principal_type` with
   the value `agent`; an access token lifespan of at most 300 s; the service account in the groups the agent needs. Then register the client
   here with the `sub` of its service account (not its `preferred_username`).
-- Until the principal type is emitted, an agent gets no tool that needs a credential from the broker: such a `tools/call` is `access_denied`
-  with the reason `principal_not_eligible`, before the broker is asked (the broker would take the agent for a person, so its rule for
-  agents cannot apply yet). Tools of a server that needs no credential still work. Never add the `azp` of an agent to
+- A tool that needs a credential is judged by the broker, which gets `pty: agent` (item above); with `MCP_BROKER_CONTRACTS_VERSION` empty the
+  gateway sends nothing and the call is `upstream_unavailable` with the reason `contracts_version_unsupported`. Never add the `azp` of an agent to
   `MCP_ALLOWED_CLIENTS`: the registry is the only list for agents, and an agent that also appeared there would be a person's client for the
   servers. One service account belongs to one agent (a second entry for it is `409 agent_exists`).
-- Not done yet, by design: the gateway sends no `pty` or `act` claim to servers or to the broker, and does not push
-  `allowedAgentClients` to servers. A server that follows 8.0.0 accepts an `azp` without `pty` only from `allowedClients`, so its answer to a
-  call from an agent is a refusal until the release that emits. Register no agent before that release.
+- Not done yet, by design: the gateway sends no `act` claim (delegation).
 
 - OpenTelemetry tracing, off by default. Set `MCP_OTLP_ENDPOINT` (the OTLP/HTTP traces URL of a collector, with the path) and restart to
   export spans. A request on the public port always starts a new trace that the gateway's sampler decides about; the client's
