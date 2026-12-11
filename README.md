@@ -59,9 +59,9 @@ and the bounds of the security settings; a setting the profile does not allow st
 
 | Setting | `enterprise` | `cloud` | Meaning |
 | --- | --- | --- | --- |
-| `MCP_CONFIRMATION_FLOOR` | `writes` | `destructive` | Level nobody goes below. `cloud` refuses `none`. |
+| `MCP_CONFIRMATION_FLOOR` | `writes` | `destructive` | Level nobody goes below. `cloud` refuses `none`. Set explicitly, it is also the lowest floor the administrator can write. |
 | `MCP_CONFIRMATION_DEFAULT` | `writes` | `destructive` | Level of a user who chose nothing; not below the floor. |
-| `MCP_CONFIRMATION_USER_CHOICE` | `false` | `true` | Whether a user may raise their own level (`PUT /admin/v1/me/confirmation-level`). |
+| `MCP_CONFIRMATION_USER_CHOICE` | `false` | `true` | Whether a user may raise their own level (`PUT /admin/v1/me/confirmation-level`). Set explicitly to `false`, it also forbids the administrator to switch it on. |
 
 `writes` asks for a code for every `UPDATE` and `DESTRUCTIVE` call, `destructive` for `DESTRUCTIVE` only, `none` for nothing. A user only raises the
 level; lowering it again needs a fresh MFA. These variables are the starting values: a call follows the floor, default and user choice of the stored
