@@ -399,8 +399,9 @@ public class GatewayConfiguration {
     /** Reads the policy data before the first request: without it every decision is a deny (policy_unavailable). */
     @Bean
     @DependsOn("devstackGuard")
-    PolicyService policyService(RegistryStore store, PolicyDataStore data, AuditLog audit, JsonMapper gatewayJson, GatewayProperties properties) {
-        return new PolicyService(store, data, audit, properties.componentId(), gatewayJson, properties.allowedClients()).start();
+    PolicyService policyService(RegistryStore store, PolicyDataStore data, AuditLog audit, JsonMapper gatewayJson, GatewayProperties properties,
+                                AgentStore agentStore) {
+        return new PolicyService(store, data, audit, properties.componentId(), gatewayJson, properties.allowedClients(), agentStore::all).start();
     }
 
     @Bean
@@ -469,7 +470,7 @@ public class GatewayConfiguration {
             throw new IllegalStateException("gateway.broker.url must be https (mTLS, C4)");
         }
         return new BrokerClient(broker.url(), tracing.wrap(tls.clientFor(broker.tlsName(), broker.timeout()), OutboundTracing.BROKER),
-                tokens, gatewayJson, broker.timeout());
+                tokens, gatewayJson, broker.timeout(), broker.confirmedContractsVersion());
     }
 
     @Bean

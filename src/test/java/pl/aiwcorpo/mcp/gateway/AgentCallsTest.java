@@ -22,19 +22,24 @@ import pl.aiwcorpo.mcp.gateway.agent.AgentClient;
 import pl.aiwcorpo.mcp.gateway.agent.AgentRegistry;
 import pl.aiwcorpo.mcp.gateway.agent.AgentStore;
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
+import pl.aiwcorpo.mcp.gateway.broker.BrokerClient;
+import pl.aiwcorpo.mcp.gateway.support.BrokerStub;
 import pl.aiwcorpo.mcp.gateway.authz.AgentCeilingAuthorizer;
+import pl.aiwcorpo.mcp.gateway.policy.PolicyService;
 import pl.aiwcorpo.mcp.gateway.registry.DefinitionGuard;
+import pl.aiwcorpo.mcp.gateway.registry.RegistryService;
 import pl.aiwcorpo.mcp.gateway.server.CredentialPolicy;
 import pl.aiwcorpo.mcp.gateway.server.McpServer;
 import pl.aiwcorpo.mcp.gateway.server.ToolDefinition;
 import pl.aiwcorpo.mcp.gateway.server.Risk;
 import pl.aiwcorpo.mcp.gateway.support.Contracts;
+import pl.aiwcorpo.mcp.testserver.TestMcpServer;
 import tools.jackson.databind.JsonNode;
 
 /**
  * An autonomous agent through the real gateway (CC-266, CC-261, CC-263): recognised from the registry, its groups cut to the ceiling, the
- * ceiling of risk in the list and at the call, the refusal of a suspended agent and of a call that needs a confirmation or a credential
- * (until the principal type is emitted). Nothing about an agent is sent to a server or to the broker yet.
+ * ceiling of risk in the list and at the call, the refusal of a suspended agent and of a call that needs a confirmation, and the principal type
+ * ({@code pty}) in the tokens to the server and the broker, which only a receiver of contractsVersion 8.0.0 or later is sent (CC-260).
  */
 class AgentCallsTest extends GatewayTestBase {
 
@@ -53,6 +58,15 @@ class AgentCallsTest extends GatewayTestBase {
     @Autowired
     DefinitionGuard definitions;
 
+    @Autowired
+    RegistryService registryService;
+
+    @Autowired
+    BrokerClient brokerClient;
+
+    @Autowired
+    PolicyService policies;
+
     @BeforeEach
     void serveTheUpdateTool() {
         env.jira.updateTool(true);
@@ -63,6 +77,7 @@ class AgentCallsTest extends GatewayTestBase {
     @AfterEach
     void removeTheAgents() {
         env.jira.updateTool(false);
+        setContractsVersion("mcp-jira", "8.0.0");
         definitions.forget("mcp-jira");
         jdbc.sql("DELETE FROM agent_clients").update();
         registry.refresh();
@@ -75,6 +90,13 @@ class AgentCallsTest extends GatewayTestBase {
             store.suspend(CLIENT, suspension.by(), suspension.at(), suspension.reason());
         }
         registry.refresh();
+        raisePolicyRevision();
+    }
+
+    /** A direct insert does not go through the admin API that raises the revision, so the servers would keep the list of agents they hold. */
+    private void raisePolicyRevision() {
+        jdbc.sql("UPDATE policy_state SET revision = revision + 1 WHERE id = 1").update();
+        policies.reload();
     }
 
     private String agentToken(String azp, String sub, boolean marker, long lifetimeSeconds) {
@@ -159,26 +181,142 @@ class AgentCallsTest extends GatewayTestBase {
     }
 
     @Test
-    void aToolThatNeedsACredentialIsRefusedToAnAgentBeforeTheBrokerUntilThePrincipalTypeIsEmitted(CapturedOutput output) throws Exception {
+    void anAgentThatCallsAToolWithACredentialSendsPtyAgentToTheBrokerAndTheServer() throws Exception {
+        env.broker.grant("agent-pat", 60);
         env.broker.clear();
         env.jira.clearRequests();
 
-        JsonNode answer = toolError(sendModern(agentToken(), "/mcp", "tools/call", "jira__get_issue",
-                "{\"name\":\"jira__get_issue\",\"arguments\":{\"issueKey\":\"ABC-1\"}}"));
+        JsonNode answer = call(agentToken(), "jira__get_issue", "{\"issueKey\":\"ABC-1\"}");
 
-        assertThat(answer.path("error").asString()).isEqualTo("access_denied");
-        assertThat(env.broker.received()).as("the broker would take the agent for a person: no pty is sent yet").isEmpty();
-        assertThat(env.jira.requests()).noneMatch(r -> "tools/call".equals(r.rpcMethod()));
-        List<JsonNode> refusals = events(output, "principal_not_eligible");
-        assertThat(refusals).isNotEmpty().allSatisfy(e -> {
-            assertThat(e.path("principalType").asString()).isEqualTo("agent");
-            assertThat(e.path("agentOwner").asString()).isEqualTo(OWNER);
-            assertThat(Contracts.schemaErrors("schemas/audit-event.schema.json", e)).isEmpty();
-        });
+        assertThat(answer.path("result").path("isError").asBoolean(false)).as(answer.toString()).isFalse();
+        assertThat(env.broker.received()).as("the broker verified the token, pty included").isNotEmpty()
+                .allSatisfy(r -> assertThat(r.rejectReason()).isNull());
+        TestMcpServer.RecordedRequest sent = env.jira.requests().stream().filter(r -> "tools/call".equals(r.rpcMethod())).reduce((first, last) -> last).orElseThrow();
+        assertThat(sent.rejectReason()).isNull();
+        JsonNode token = claims(sent.header("authorization"));
+        assertThat(token.path("pty").asString()).isEqualTo("agent");
+        assertThat(token.has("act")).isFalse();
+        assertThat(token.has("mfa")).isFalse();
+        assertThat(token.path("sub").asString()).isEqualTo(SERVICE_ACCOUNT);
+        assertThat(token.path("usr").asString()).isEqualTo("service-account-" + CLIENT);
+        assertThat(token.path("azp").asString()).isEqualTo(CLIENT);
+        assertThat(token.path("grp").valueStream().map(JsonNode::asString)).containsExactlyInAnyOrderElementsOf(CEILING);
+        assertThat(Contracts.schemaErrors("schemas/internal-jwt.schema.json", token)).isEmpty();
+        assertThat(env.jira.requests()).filteredOn(r -> r.header("authorization") != null)
+                .allSatisfy(r -> assertThat(claims(r.header("authorization")).path("pty").asString()).as(r.rpcMethod()).isEqualTo("agent"));
     }
 
     @Test
-    void aToolWithoutACredentialIsStillOpenToAnAgentAndAPersonIsNeverAffected() {
+    void aPersonNeverCarriesPtyToTheServerOrTheBroker() throws Exception {
+        env.broker.grant("agent-pat", 60);
+        env.broker.clear();
+        env.jira.clearRequests();
+
+        JsonNode answer = call(aliceToken(), "jira__get_issue", "{\"issueKey\":\"ABC-1\"}");
+
+        assertThat(answer.path("result").path("isError").asBoolean(false)).as(answer.toString()).isFalse();
+        assertThat(env.jira.requests()).filteredOn(r -> r.header("authorization") != null)
+                .allSatisfy(r -> assertThat(claims(r.header("authorization")).has("pty")).as(r.rpcMethod()).isFalse());
+    }
+
+    @Test
+    void aServerOfAnOlderContractsVersionIsNotSentTheCallOfAnAgentAndAPersonIsNotAffected(CapturedOutput output) throws Exception {
+        for (String older : new String[] {"7.4.0", null}) {
+            setContractsVersion("mcp-jira", older);
+            env.broker.grant("agent-pat", 60);
+            env.broker.clear();
+            env.jira.clearRequests();
+
+            JsonNode answer = toolError(sendModern(agentToken(), "/mcp", "tools/call", "jira__get_issue",
+                    "{\"name\":\"jira__get_issue\",\"arguments\":{\"issueKey\":\"ABC-1\"}}"));
+
+            assertThat(answer.path("error").asString()).as(String.valueOf(older)).isEqualTo("upstream_unavailable");
+            assertThat(Contracts.schemaErrors("schemas/tool-error.schema.json", answer)).isEmpty();
+            assertThat(env.jira.requests()).as("no session, no call").isEmpty();
+            assertThat(env.broker.received()).as("nor a credential").isEmpty();
+            List<JsonNode> refusals = events(output, "contracts_version_unsupported");
+            assertThat(refusals).extracting(e -> e.path("event").asString()).contains("policy_decision", "tool_call");
+            assertThat(refusals).allSatisfy(e -> {
+                assertThat(e.path("decision").asString()).isEqualTo("deny");
+                assertThat(e.path("principalType").asString()).isEqualTo("agent");
+                assertThat(Contracts.schemaErrors("schemas/audit-event.schema.json", e)).isEmpty();
+            });
+
+            JsonNode person = call(aliceToken(), "jira__get_issue", "{\"issueKey\":\"ABC-1\"}");
+            assertThat(person.path("result").path("isError").asBoolean(false)).as(person.toString()).isFalse();
+        }
+    }
+
+    @Test
+    void aBrokerThatRefusesTheAgentIsAccessDeniedWithTheRealReasonAndNoPortalLink(CapturedOutput output) throws Exception {
+        for (BrokerStub.Mode mode : List.of(BrokerStub.Mode.PRINCIPAL_NOT_ELIGIBLE, BrokerStub.Mode.REQUIRED)) {
+            env.broker.mode(mode);
+            env.jira.clearRequests();
+
+            JsonNode answer = toolError(sendModern(agentToken(), "/mcp", "tools/call", "jira__get_issue",
+                    "{\"name\":\"jira__get_issue\",\"arguments\":{\"issueKey\":\"ABC-1\"}}"));
+
+            assertThat(answer.path("error").asString()).as(mode.name()).isEqualTo("access_denied");
+            assertThat(answer.has("requiredEntitlements") || answer.has("connectUrl")).isFalse();
+            assertThat(Contracts.schemaErrors("schemas/tool-error.schema.json", answer)).isEmpty();
+            assertThat(env.jira.requests()).noneMatch(r -> "tools/call".equals(r.rpcMethod()));
+        }
+        assertThat(events(output, "principal_not_eligible")).extracting(e -> e.path("event").asString()).contains("tool_call");
+    }
+
+    @Test
+    void aBrokerNotConfirmedAtEightIsNotSentTheCallOfAnAgentToACredentialTool(CapturedOutput output) throws Exception {
+        Object before = org.springframework.test.util.ReflectionTestUtils.getField(brokerClient, "contractsVersion");
+        org.springframework.test.util.ReflectionTestUtils.setField(brokerClient, "contractsVersion", "");
+        try {
+            env.broker.clear();
+            env.jira.clearRequests();
+
+            JsonNode answer = toolError(sendModern(agentToken(), "/mcp", "tools/call", "jira__get_issue",
+                    "{\"name\":\"jira__get_issue\",\"arguments\":{\"issueKey\":\"ABC-1\"}}"));
+
+            assertThat(answer.path("error").asString()).isEqualTo("upstream_unavailable");
+            assertThat(env.broker.received()).isEmpty();
+            assertThat(env.jira.requests()).as("not even a session").isEmpty();
+            assertThat(events(output, "contracts_version_unsupported")).isNotEmpty();
+            assertThat(call(aliceToken(), "jira__get_issue", "{\"issueKey\":\"ABC-1\"}").path("result").path("isError").asBoolean(false))
+                    .as("a person is not affected").isFalse();
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(brokerClient, "contractsVersion", before);
+        }
+    }
+
+    @Test
+    void anIneligibleAgentGetsThePermanentRefusalEvenOnAServerThatIsTooOld() throws Exception {
+        register(Risk.UPDATE, null);
+        setContractsVersion("mcp-jira", "7.4.0");
+        env.jira.clearRequests();
+
+        JsonNode answer = toolError(sendModern(agentToken(), "/mcp", "tools/call", "jira__add_comment",
+                "{\"name\":\"jira__add_comment\",\"arguments\":{\"issueKey\":\"ABC-1\",\"comment\":\"x\"}}"));
+
+        assertThat(answer.path("error").asString()).as("needs a confirmation: no version can change that").isEqualTo("access_denied");
+        assertThat(env.jira.requests()).isEmpty();
+    }
+
+    @Test
+    void anAgentListsNothingFromAServerThatIsTooOldAndStartsNoReadOfIt() throws Exception {
+        setContractsVersion("mcp-jira", "7.4.0");
+        env.jira.clearRequests();
+
+        assertThat(listed(agentToken())).noneMatch(name -> name.startsWith("jira__"));
+        assertThat(env.jira.requests()).isEmpty();
+        assertThat(listed(aliceToken())).contains("jira__get_issue");
+    }
+
+    private void setContractsVersion(String serverId, String version) {
+        jdbc.sql("UPDATE registry_servers SET contracts_version = ? WHERE server_id = ?").params(version, serverId).update();
+        jdbc.sql("UPDATE registry_changes SET version = version + 1 WHERE id = 1").update();
+        registryService.reloadChanged();
+    }
+
+    @Test
+    void aToolWithoutAConfirmationIsOpenToAnAgentWhateverItsCredentialAndAPersonIsNeverAffected() {
         McpServer open = new McpServer("mcp-open", "open", java.net.URI.create("https://mcp-open.internal:8443/mcp"), "1.0.0", true,
                 new CredentialPolicy(false, Set.of(), List.of(), false, null), Map.of());
         McpServer needs = new McpServer("mcp-needs", "needs", java.net.URI.create("https://mcp-needs.internal:8443/mcp"), "1.0.0", true,
@@ -189,7 +327,7 @@ class AgentCallsTest extends GatewayTestBase {
         GatewayUser person = new GatewayUser("p", "alice", "claude-code", List.of(), "t");
 
         assertThat(AgentCeilingAuthorizer.eligible(agent, open, read)).isTrue();
-        assertThat(AgentCeilingAuthorizer.eligible(agent, needs, read)).isFalse();
+        assertThat(AgentCeilingAuthorizer.eligible(agent, needs, read)).as("the broker judges the agent by pty").isTrue();
         assertThat(AgentCeilingAuthorizer.eligible(agent, open, update)).as("no authenticator to confirm with").isFalse();
         assertThat(AgentCeilingAuthorizer.eligible(person, needs, update)).isTrue();
     }

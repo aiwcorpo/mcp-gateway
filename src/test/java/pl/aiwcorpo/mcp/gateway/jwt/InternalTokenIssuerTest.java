@@ -50,6 +50,37 @@ class InternalTokenIssuerTest {
     }
 
     @Test
+    void anAgentTokenCarriesPtyAgentWithTheAccountOfTheAgentAndNeitherActNorMfa() throws Exception {
+        GatewayUser agent = new GatewayUser("7d0f3c1e-2b64-4a8e-9a0b-5c1f6e2d8a47", "service-account-agent-reports", "agent-reports",
+                List.of("mcp-jira-read"), "raw", new GatewayUser.Agent("agent-reports", "4c7d1e90-5a2b-4e63-8f14-b2a9d0c6e358"));
+        String rid = UuidV7.next();
+        String token = issuer.forUser("mcp-jira", agent, "get_issue", rid);
+        JsonNode claims = claims(token);
+
+        assertThat(claims.path("pty").asString()).isEqualTo("agent");
+        assertThat(claims.path("sub").asString()).isEqualTo(agent.sub());
+        assertThat(claims.path("usr").asString()).isEqualTo("service-account-agent-reports");
+        assertThat(claims.path("azp").asString()).isEqualTo("agent-reports");
+        assertThat(claims.path("grp").toString()).isEqualTo("[\"mcp-jira-read\"]");
+        assertThat(claims.has("act")).isFalse();
+        assertThat(claims.has("mfa")).isFalse();
+        assertThat(Contracts.schemaErrors("schemas/internal-jwt.schema.json", claims)).isEmpty();
+        assertThat(receiver("mcp-jira").verify("Bearer " + token, rid, InternalJwtVerifier.RequestRule.forJsonRpc("tools/call", "get_issue"))
+                .reason()).isNull();
+        assertThat(claims(issuer.forUser("mcp-jira", agent, null, UuidV7.next())).path("pty").asString()).as("also without a tool").isEqualTo("agent");
+        assertThat(claims(issuer.forUser("mcp-jira", agent, null, "docs://docs/runbook", UuidV7.next(), null, null)).path("pty").asString())
+                .as("and for a resource").isEqualTo("agent");
+    }
+
+    @Test
+    void aPersonTokenHasNoPtyAndTheServiceVariantNeitherAndUserIsNeverAValue() throws Exception {
+        assertThat(claims(issuer.forUser("mcp-jira", alice, "get_issue", UuidV7.next())).has("pty")).isFalse();
+        assertThat(claims(issuer.forUser("mcp-jira", alice, null, UuidV7.next())).has("pty")).isFalse();
+        assertThat(claims(issuer.forService("mcp-jira", UuidV7.next())).has("pty")).isFalse();
+        assertThat(alice.principalType()).as("the Cedar value, not the claim").isEqualTo("user");
+    }
+
+    @Test
     void theClassificationOfAnAdapterToolTravelsAsAPairThatFitsAndOnlyWithATool() throws Exception {
         String rid = UuidV7.next();
         String token = issuer.forUser("mcp-opensearch", alice, "get_issue", rid, "READ_ONLY", "read");

@@ -28,6 +28,11 @@ public class CredentialService {
         this.meters = meters;
     }
 
+    /** Whether the broker may be sent the claims of 8.0.0 ({@code pty}); asked before an agent's call, so that a refusal needs no traffic. */
+    public boolean brokerAcceptsNewClaims() {
+        return broker.acceptsNewClaims();
+    }
+
     public Resolution resolve(GatewayUser user, String system, CredentialPolicy policy, String tool, String requestId) {
         return resolve(user, system, policy, tool, requestId, true);
     }

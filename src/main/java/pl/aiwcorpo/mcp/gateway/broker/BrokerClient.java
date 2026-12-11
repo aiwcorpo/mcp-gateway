@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import pl.aiwcorpo.mcp.gateway.auth.GatewayUser;
 import pl.aiwcorpo.mcp.gateway.jwt.InternalTokenIssuer;
+import pl.aiwcorpo.mcp.gateway.primitive.ContractsVersion;
 import pl.aiwcorpo.mcp.gateway.upstream.BoundedInputStream;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
@@ -41,13 +42,21 @@ public class BrokerClient implements AuthenticatorPort {
     private final InternalTokenIssuer tokens;
     private final JsonMapper json;
     private final Duration timeout;
+    private final String contractsVersion;
 
-    public BrokerClient(URI baseUrl, HttpClient http, InternalTokenIssuer tokens, JsonMapper json, Duration timeout) {
+    /** @param contractsVersion the broker version the operator confirmed (gateway.broker.confirmed-contracts-version), null or empty when none */
+    public BrokerClient(URI baseUrl, HttpClient http, InternalTokenIssuer tokens, JsonMapper json, Duration timeout, String contractsVersion) {
         this.baseUrl = baseUrl;
         this.http = http;
         this.tokens = tokens;
         this.json = json;
         this.timeout = timeout;
+        this.contractsVersion = contractsVersion;
+    }
+
+    /** False for a broker that was not confirmed at 8.0.0 or later: it must not be sent a token with {@code pty}. */
+    public boolean acceptsNewClaims() {
+        return ContractsVersion.supportsNewClaims(contractsVersion);
     }
 
     /** {@code POST /v1/credentials/resolve}; {@code tool} is the server-side tool name (C2, CC-038). */
@@ -59,6 +68,9 @@ public class BrokerClient implements AuthenticatorPort {
     /** As above for a {@code resources/read}: the token names the URI instead of a tool (CC-260, CC-261), exactly one of the two. */
     public Resolution resolve(GatewayUser user, String system, List<String> scopes, String subjectToken, String tool, String resource,
                               String requestId) {
+        if (user.isAgent() && !acceptsNewClaims()) {
+            return new Resolution.Unavailable("contracts_version_unsupported");
+        }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("system", system);
         if (!scopes.isEmpty()) {
@@ -96,7 +108,12 @@ public class BrokerClient implements AuthenticatorPort {
         return switch (status) {
             case 200 -> granted(body, requestId);
             case 409 -> required(body, system, requestId);
-            case 403 -> "exchange_denied".equals(errorOf(body)) ? new Resolution.Denied("exchange_denied") : failed(status, requestId);
+            case 403 -> switch (String.valueOf(errorOf(body))) {
+                case "exchange_denied" -> new Resolution.Denied("exchange_denied");
+                // An agent on a credential type or a system that is not for agents; C10 access_denied like a refused exchange.
+                case "principal_not_eligible" -> new Resolution.Denied("principal_not_eligible");
+                default -> failed(status, requestId);
+            };
             case 422 -> "system_not_configured".equals(errorOf(body)) ? configuration(system, requestId) : failed(status, requestId);
             case 503 -> new Resolution.Unavailable("broker_503");
             default -> status >= 500 ? new Resolution.Unavailable("broker_" + status) : failed(status, requestId);

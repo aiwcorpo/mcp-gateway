@@ -39,7 +39,7 @@ public final class BrokerStub implements AutoCloseable {
         }
     }
 
-    public enum Mode { GRANT, REQUIRED, UNAVAILABLE, DROP, REJECT, BAD_BODY, EXCHANGE_DENIED, SYSTEM_NOT_CONFIGURED, EXCHANGED_WITHOUT_EXPIRY, OTHER_TYPE, UNKNOWN_TYPE }
+    public enum Mode { GRANT, REQUIRED, UNAVAILABLE, DROP, REJECT, BAD_BODY, EXCHANGE_DENIED, PRINCIPAL_NOT_ELIGIBLE, SYSTEM_NOT_CONFIGURED, EXCHANGED_WITHOUT_EXPIRY, OTHER_TYPE, UNKNOWN_TYPE }
 
     private final HttpsServer server;
     private final InternalJwtVerifier verifier;
@@ -183,6 +183,7 @@ public final class BrokerStub implements AutoCloseable {
                 case DROP -> throw new IOException("connection dropped on purpose");
                 case REJECT -> send(exchange, 401, "{\"error\":\"unauthenticated\"}");
                 case EXCHANGE_DENIED -> send(exchange, 403, "{\"error\":\"exchange_denied\"}");
+                case PRINCIPAL_NOT_ELIGIBLE -> send(exchange, 403, "{\"error\":\"principal_not_eligible\"}");
                 case SYSTEM_NOT_CONFIGURED -> send(exchange, 422, "{\"error\":\"system_not_configured\"}");
                 case EXCHANGED_WITHOUT_EXPIRY -> send(exchange, 200, "{\"scheme\":\"Bearer\",\"value\":\"" + secret
                         + "\",\"type\":\"token-exchange\",\"expiresAt\":null,\"cacheTtlSeconds\":30}");

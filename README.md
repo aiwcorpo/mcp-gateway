@@ -47,6 +47,7 @@ Required, in `deploy/gateway.env`. The Compose files set the database, Redis and
 | `MCP_OIDC_JWKS_URI` | key set of the identity provider |
 | `MCP_BROKER_URL` | address of the credential broker, `https://<host>:8443` |
 | `MCP_BROKER_TLS_NAME` | name in the broker certificate (default in the file: `mcp-credential-broker.internal`) |
+| `MCP_BROKER_CONTRACTS_VERSION` | optional; set to the contracts version of the broker once it runs 8.0.0 or later; empty means agents get no tools or resource templates that need a credential |
 | `MCP_TLS_STORE_PASSWORD` | password of both stores in `certs/` |
 
 Optional settings (allowed AI clients, rate limits, own certificate on the public port, refused server addresses) are listed in `src/main/resources/application.yml`.

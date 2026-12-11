@@ -70,9 +70,8 @@ class PolicyDataVectorsTest {
                 revisionVectors++;
                 continue;
             }
-            // Left out, for the slice that emits to servers: the check of azp against allowedClients and allowedAgentClients (azp, pty) is made by the
-            // server (starter), which receives allowedAgentClients only from that slice; the gateway has no twin of it to run.
             if (shape.has("azp")) {
+                // Judged by theClientGateOfTheServer.
                 agentVectors++;
                 continue;
             }
@@ -95,6 +94,40 @@ class PolicyDataVectorsTest {
         assertThat(revisionVectors).isEqualTo(2);
         assertThat(agentVectors).isEqualTo(17);
         return tests;
+    }
+
+    /**
+     * The check of azp against allowedClients and allowedAgentClients, as the test server makes it (testserver.ClientGate): the vectors with
+     * the data held and a method the gate covers. The others of the directory are about a revision or a receiver this gateway does not run.
+     */
+    @TestFactory
+    List<DynamicTest> theClientGateOfTheServer() {
+        List<DynamicTest> tests = new ArrayList<>();
+        for (Vectors.Vector vector : Vectors.of("policy-data-gate")) {
+            JsonNode input = vector.document().path("input");
+            JsonNode held = input.path("held");
+            boolean flat = input.has("allowedClients") && input.has("azp");
+            boolean current = held.path("allowedClients").isArray() && input.path("prv").asLong() == held.path("revision").asLong()
+                    && List.of("tools/call", "resources/read", "prompts/get").contains(input.path("method").asString(""));
+            if (!flat && !current) {
+                continue;
+            }
+            tests.add(DynamicTest.dynamicTest(vector.name(), () -> {
+                JsonNode data = flat ? input : held;
+                boolean allowed = pl.aiwcorpo.mcp.testserver.ClientGate.allows(input.has("pty") ? input.path("pty").asString() : null,
+                        input.path("azp").asString(), strings(data.path("allowedClients")), strings(data.path("allowedAgentClients")));
+                assertThat(allowed ? "continue" : "deny").as(vector.document().path("description").asString())
+                        .isEqualTo(vector.document().path("expected").path("decision").asString());
+            }));
+        }
+        assertThat(tests).hasSizeGreaterThanOrEqualTo(10);
+        return tests;
+    }
+
+    private static List<String> strings(JsonNode array) {
+        List<String> out = new ArrayList<>();
+        array.forEach(item -> out.add(item.asString()));
+        return out;
     }
 
     @TestFactory
