@@ -239,11 +239,12 @@ public class McpGatewayService {
             }
             after = opened.get();
         }
+        ConfirmationLevels.Rule codeRule = confirmations.levels().forUser(ctx.user());
         List<ToolsPage.Entry<ObjectNode>> entries = new ArrayList<>();
         Map<McpServer, Future<List<ToolsPage.Entry<ObjectNode>>>> reads = new LinkedHashMap<>();
         for (McpServer server : serversOf(ctx)) {
             if (touches(ctx.filter(), server)) {
-                reads.put(server, listReaders.submit(() -> listFrom(ctx, server)));
+                reads.put(server, listReaders.submit(() -> listFrom(ctx, server, codeRule)));
             }
         }
         long deadline = System.nanoTime() + toolsListTimeout.toNanos();
@@ -282,7 +283,7 @@ public class McpGatewayService {
                 && !filter.exclude().map(excluded -> excluded.contains(server.system())).orElse(false);
     }
 
-    private List<ToolsPage.Entry<ObjectNode>> listFrom(CallContext ctx, McpServer server) throws RpcFailure {
+    private List<ToolsPage.Entry<ObjectNode>> listFrom(CallContext ctx, McpServer server, ConfirmationLevels.Rule codeRule) throws RpcFailure {
         List<ToolsPage.Entry<ObjectNode>> out = new ArrayList<>();
         if (ctx.user().isAgent() && !ContractsVersion.supportsNewClaims(server.primitives().contractsVersion())) {
             // The read would be refused by the sessions (pty cannot be sent), and a person waiting on the same read would fail with it.
@@ -303,7 +304,6 @@ public class McpGatewayService {
         // The list the client sees is built from the approved definitions; the server's own list only decides which of them
         // may be shown now (CC-133).
         DefinitionGuard.Reading reading = definitions(ctx, server);
-        ConfirmationLevels.Rule codeRule = confirmations.levels().forUser(ctx.user());
         for (ToolDefinition definition : inScope) {
             Verdict verdict = reading.verdicts().getOrDefault(definition.name(), Verdict.NOT_SERVED);
             if (ListedTools.listed(candidate(server, definition, verdict != Verdict.NOT_SERVED, verdict == Verdict.INTACT, allowed))) {
@@ -661,26 +661,28 @@ public class McpGatewayService {
             String code = e.kind() == UpstreamException.Kind.UNAVAILABLE ? "upstream_unavailable" : "internal_error";
             String message = e.kind() == UpstreamException.Kind.UNAVAILABLE
                     ? "The MCP server is unavailable. Try again later." : "The call could not be completed.";
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", e.reason(), null, errors.error(code, message));
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow",
+                    e.reason() != null ? e.reason() : codeRule.auditReason(), null, errors.error(code, message));
         } catch (RuntimeException e) {
             // Only the class: JDK messages can quote header values, i.e. the credential.
             log.error("tools/call rid={} to {} failed: {}", ctx.requestId(), server.serverId(), e.getClass().getName());
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null,
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), null,
                     errors.error("internal_error", "The call could not be completed."));
         }
         if (response.has("error")) {
             JsonNode error = response.get("error");
-            finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, "internal_error", null);
+            finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), "internal_error", null);
             int code = error.path("code").isInt() ? error.path("code").asInt() : -32603;
             throw new RpcFailure(code, safeMessage(code), 200);
         }
         JsonNode result = response.path("result");
         if (!result.isObject()) {
-            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", null, null,
+            return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow", codeRule.auditReason(), null,
                     errors.error("internal_error", "The call could not be completed."));
         }
         ObjectNode shaped = withGatewayLinks(server, (ObjectNode) result);
         boolean linksRemoved = removeForeignLinks(server, shaped);
+        // The event has one reason: removed links are a security finding and take the slot from confirmation_not_required.
         return finish(callKey, ctx, server, tool, credential, started, argsLength, "allow",
                 linksRemoved ? LinkBlocks.REFUSED : codeRule.auditReason(), null, shaped);
     }
