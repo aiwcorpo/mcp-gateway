@@ -2,6 +2,10 @@
 
 [![aiwcorpo/mcp-gateway MCP server](https://glama.ai/mcp/servers/aiwcorpo/mcp-gateway/badges/score.svg)](https://glama.ai/mcp/servers/aiwcorpo/mcp-gateway)
 
+> **Looking to install it?** Start with [MCP Platform](https://github.com/aiwcorpo/mcp-platform): it runs this gateway together with the
+> identity provider, credential broker and portal it needs, with a 15-minute local quick start. This repository is the gateway
+> component on its own, for teams that already run the rest.
+
 Part of [MCP Platform](https://github.com/aiwcorpo/mcp-platform), a self-hosted MCP gateway for companies. Documentation: [mcp.aiwcorpo.pl](https://mcp.aiwcorpo.pl/).
 
 The single entry point for AI clients on the aiwcorpo MCP platform: it signs the user in with the identity provider token, takes the user's credential from the credential broker and forwards the call to the MCP server.
@@ -11,6 +15,7 @@ The single entry point for AI clients on the aiwcorpo MCP platform: it signs the
 The gateway is normally installed with the rest of the platform, through the Compose bundle in `mcp-platform`:
 
 ```bash
+git clone https://github.com/aiwcorpo/mcp-platform.git
 cd mcp-platform
 cp platform.env .env        # set MCP_DOMAIN
 docker compose up -d
